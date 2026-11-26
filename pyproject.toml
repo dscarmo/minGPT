@@ -18,6 +18,17 @@ dev = [
     "pytest",
     "jupyter",
 ]
+r3 = [
+    "datasets",
+    "dvclive",
+    "lightning",
+    "numpy",
+    "python-dotenv",
+    "transformers",
+]
+
+[tool.uv]
+default-groups = ["dev", "r3"]
 
 [build-system]
 requires = ["setuptools>=61"]
@@ -25,3 +36,6 @@ build-backend = "setuptools.build_meta"
 
 [tool.setuptools]
 packages = ["mingpt"]
+
+[tool.uv.workspace]
+members = ["projects/R3"]

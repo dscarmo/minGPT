@@ -1,0 +1,213 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>R3 next word</title>
+<style>
+  :root {
+    color-scheme: light;
+    --ink: #1c1915;
+    --muted: #6b645b;
+    --paper: #f6f1e7;
+    --card: #fffdf8;
+    --line: #e2d9cb;
+    --bar: #c46b2d;
+    --gold: #2f6f4e;
+    --gold-bg: #e5f2ea;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    background: var(--paper);
+    color: var(--ink);
+    font: 16px/1.45 "Iowan Old Style", Palatino, "Palatino Linotype", Georgia, serif;
+  }
+  header, main { width: min(820px, calc(100% - 32px)); margin: 0 auto; }
+  header { padding: 28px 0 8px; }
+  h1 { font-size: 28px; font-weight: 600; margin: 0 0 4px; }
+  #meta, #gold { color: var(--muted); font: 13px/1.4 ui-sans-serif, system-ui, sans-serif; }
+  textarea {
+    width: 100%;
+    min-height: 180px;
+    margin-top: 16px;
+    padding: 16px;
+    border: 1px solid var(--line);
+    border-radius: 10px;
+    background: var(--card);
+    color: var(--ink);
+    font: 18px/1.5 "Iowan Old Style", Palatino, Georgia, serif;
+    resize: vertical;
+  }
+  .controls {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    align-items: center;
+    margin: 12px 0;
+    font: 14px/1 ui-sans-serif, system-ui, sans-serif;
+  }
+  button, label {
+    border: 1px solid var(--line);
+    background: var(--card);
+    color: var(--ink);
+    border-radius: 999px;
+    padding: 8px 14px;
+  }
+  button { cursor: pointer; }
+  button:hover { border-color: var(--bar); }
+  label { display: flex; gap: 8px; align-items: center; }
+  #preds { display: flex; flex-direction: column; gap: 2px; margin: 8px 0 32px; }
+  #preds button {
+    display: grid;
+    grid-template-columns: 16px minmax(80px, 180px) 1fr 64px;
+    gap: 10px;
+    align-items: center;
+    width: 100%;
+    padding: 7px 10px;
+    border: 0;
+    border-radius: 8px;
+    background: transparent;
+    text-align: left;
+    cursor: pointer;
+    font: 15px/1.2 ui-sans-serif, system-ui, sans-serif;
+  }
+  #preds button:hover { background: #efe7da; }
+  #preds button.gold { background: var(--gold-bg); }
+  .rank { color: var(--muted); font-size: 12px; }
+  .piece { white-space: pre; font: 16px/1.2 ui-monospace, "Cascadia Code", monospace; }
+  .track { height: 8px; background: #efe7da; border-radius: 99px; overflow: hidden; }
+  .fill { height: 100%; background: var(--bar); }
+  #preds button.gold .fill { background: var(--gold); }
+  .prob { text-align: right; color: var(--muted); font-variant-numeric: tabular-nums; }
+  #error { color: #8d2d2d; font: 14px/1.4 ui-sans-serif, system-ui, sans-serif; }
+</style>
+</head>
+<body>
+<header>
+  <h1>Next word</h1>
+  <p id="meta">loading the model…</p>
+</header>
+<main>
+  <textarea id="context" spellcheck="false" placeholder="A context, or use Random context"></textarea>
+  <p id="gold"></p>
+  <div class="controls">
+    <button id="random" type="button">Random context</button>
+    <button id="sample" type="button">Sample next</button>
+    <button id="more" type="button">Continue</button>
+    <label>temperature <input id="temp" type="range" min="0.2" max="1.4" step="0.1" value="0.8"><span id="temp-val">0.8</span></label>
+  </div>
+  <p id="error"></p>
+  <div id="preds"></div>
+</main>
+<script>
+const context = document.querySelector("#context");
+const preds = document.querySelector("#preds");
+const goldLine = document.querySelector("#gold");
+const errorLine = document.querySelector("#error");
+const temp = document.querySelector("#temp");
+const tempVal = document.querySelector("#temp-val");
+let goldId = null;
+let timer = null;
+
+temp.addEventListener("input", () => { tempVal.textContent = temp.value; });
+
+async function api(path, body) {
+  const res = await fetch(path, {
+    method: "POST",
+    headers: {"Content-Type": "application/json"},
+    body: JSON.stringify(body || {}),
+  });
+  const data = await res.json();
+  if (!res.ok) throw new Error(data.error || res.statusText);
+  return data;
+}
+
+function render(data) {
+  const top = data.predictions[0] ? data.predictions[0].prob : 1;
+  preds.replaceChildren();
+  for (const item of data.predictions) {
+    const row = document.createElement("button");
+    row.type = "button";
+    if (goldId !== null && item.id === goldId) row.className = "gold";
+    row.innerHTML = '<span class="rank"></span><span class="piece"></span><span class="track"><span class="fill"></span></span><span class="prob"></span>';
+    row.querySelector(".rank").textContent = item.rank;
+    row.querySelector(".piece").textContent = item.text === "" ? "∅" : item.text;
+    row.querySelector(".fill").style.width = (100 * item.prob / top) + "%";
+    row.querySelector(".prob").textContent = (100 * item.prob).toFixed(item.prob >= 0.01 ? 1 : 2) + "%";
+    row.addEventListener("click", () => append(item.text));
+    preds.append(row);
+  }
+  if (data.gold) {
+    const mark = data.gold.rank <= data.predictions.length ? "in the list" : "not in the top " + data.predictions.length;
+    goldLine.textContent = "The story continued with “" + data.gold.text + "” — rank " + data.gold.rank + ", " + (100 * data.gold.prob).toFixed(2) + "% (" + mark + ").";
+  }
+}
+
+async function predict() {
+  errorLine.textContent = "";
+  try {
+    const data = await api("/api/predict", {text: context.value, k: 16, gold_id: goldId});
+    render(data);
+  } catch (err) {
+    errorLine.textContent = err.message;
+  }
+}
+
+function schedule() {
+  clearTimeout(timer);
+  timer = setTimeout(predict, 200);
+}
+
+async function append(piece) {
+  goldId = null;
+  goldLine.textContent = "";
+  context.value += piece;
+  context.focus();
+  await predict();
+}
+
+document.querySelector("#random").addEventListener("click", async () => {
+  errorLine.textContent = "";
+  try {
+    const data = await api("/api/random");
+    context.value = data.text;
+    goldId = data.gold_id;
+    goldLine.textContent = "From the validation stories. The next word was “" + data.gold + "”.";
+    await predict();
+  } catch (err) {
+    errorLine.textContent = err.message;
+  }
+});
+
+async function extend(n) {
+  errorLine.textContent = "";
+  goldId = null;
+  goldLine.textContent = "";
+  try {
+    const data = await api("/api/continue", {
+      text: context.value,
+      n: n,
+      temperature: Number(temp.value),
+      top_k: 40,
+    });
+    context.value = data.text;
+    await predict();
+  } catch (err) {
+    errorLine.textContent = err.message;
+  }
+}
+
+document.querySelector("#sample").addEventListener("click", () => extend(1));
+document.querySelector("#more").addEventListener("click", () => extend(40));
+context.addEventListener("input", () => { goldId = null; goldLine.textContent = ""; schedule(); });
+
+fetch("/api/info").then(r => r.json()).then(info => {
+  const step = info.step === null ? "no checkpoint, initialized weights" : "step " + info.step;
+  document.querySelector("#meta").textContent = info.checkpoint + " · " + step + " · " + info.params + " · " + info.device;
+}).catch(err => { document.querySelector("#meta").textContent = err.message; });
+
+document.querySelector("#random").click();
+</script>
+</body>
+</html>
