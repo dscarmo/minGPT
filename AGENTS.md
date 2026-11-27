@@ -10,7 +10,7 @@ The user leads the science. Work as a postdoc under that supervision: argue when
 
 ## Intensity
 
-The width-3 residual is a claim that a token can be carried by magnitude as well as by direction. Float64 is part of that claim. fp16 has a 10-bit mantissa and rounds small magnitudes off. On the float64 path the chunked loss skips its fp16 autocast and sums in float64. `F.scaled_dot_product_attention` in float64 matched an explicit float64 attention to about 1e-15 absolute on a 64-wide head, and exactly on head dim 1. TensorBoard still stores the scalar as float32. `predict.py` still wraps inference in fp16 autocast and is not part of the training measurement.
+The width-3 residual is a claim that a token can be carried by magnitude as well as by direction. fp16 has a 10-bit mantissa and rounds small magnitudes off, so neither shot is mixed precision. The first shot is float64 on the RTX 2060 Super. The second shot is the same wiring in IEEE float32 on an RTX 5060 Ti (16 GB): Lightning `32-true`, TF32 off, and the chunked loss summed in float32 with autocast off. Float32 was chosen so that card can hold a much larger batch. It is a fresh run from seed 1337, not a cast of the float64 weights. On the float64 path the chunked loss skips its fp16 autocast and sums in float64. `F.scaled_dot_product_attention` in float64 matched an explicit float64 attention to about 1e-15 absolute on a 64-wide head, and exactly on head dim 1. TensorBoard still stores the scalar as float32. `predict.py` still wraps inference in fp16 autocast and is not part of either training measurement.
 
 LayerNorm on 3 channels removes that magnitude. The next world run keeps LayerNorm only in the 1024 workspace:
 
@@ -23,11 +23,30 @@ A shared LayerNorm on `to_world` was the other candidate. It makes the world upd
 
 The exponent sits on the token length, not on the projected scalar. Per output channel, `h_i = (w_i · x) ||x||^{α_i - 1}`, with `α_i` initialized at 1. The same formula is on `from_world`, with `||h||` and one exponent per residual channel, also initialized at 1. At 1 this is the linear map, and the sign stays inside the dot product for every exponent. A signed power of the projection was the earlier formula. It needs an explicit `sign` because the base can be negative. A quadratic lift of the 3-vector is the actual higher-order matmul and is not in this shot. No power on the attention products.
 
-The code is in `projects/R3/gpt.py` (`radius_map`, `--radius`). The run `r3_world_1024_radius_64bit` started 27 Nov 2026 at 15:46 (-03): float64, batch 48, weight decay 0, 100,000 steps, validation every 2,000. Step 1 reserved 5.44 GiB. It was still training at 17:17 (-03). Do not kill it and do not start another GPU job on top of it. Log: `projects/R3/runs/r3_world_1024_radius_64bit.log`.
+The code is in `projects/R3/gpt.py` (`radius_map`, `--radius`) and `projects/R3/train.py` (`--double`, `--float32`, `--fit-free-gb`). `--double` is Lightning `64-true`. `--float32` is Lightning `32-true` and turns TF32 off (`set_float32_matmul_precision("highest")`, and both CUDA and cuDNN `allow_tf32` flags). Omitting both on a GPU is still `16-mixed`. The chunked loss enables its fp16 autocast when mixed precision is already on, including when that path hands it a float32 residual. A float32 hidden state with autocast off stays float32 in the forward and the backward. The decision is saved on the autograd context.
 
-## Left off (27 Nov 2026, 17:17 -03)
+`r3_world_1024_radius_64bit` started 27 Nov 2026 at 15:46 (-03) on the 2060: float64, batch 48, weight decay 0, 100,000 steps, validation every 2,000. Step 1 reserved 5.44 GiB. It was still training at 17:17 (-03). Leave that process running. Do not start another GPU job on that card. Log: `projects/R3/runs/r3_world_1024_radius_64bit.log`. The process loaded commit `2b32659`. Later commits do not change it.
 
-`r3_world_1024_radius_64bit` is the job on the GPU. Leave it running. The user went home with that instruction. Dashboard (port 8766) and TensorBoard (port 6006) were stopped on purpose so only training remained. Do not bring either viewer back unless asked.
+`r3_world_1024_radius_32bit` is the same recipe on the 5060 Ti. `--fit-free-gb 1` probes one training step and picks the largest batch that leaves about 1 GiB free, which on a 16 GB card is about 14–15 GiB for the process. The batch will not be 48. The step budget stays 100,000, so this run sees more tokens per step than the float64 run. A loss gap between them is dtype and batch together. Keep weight decay at 0, the learning rate at 6e-4, the gradient clip at 1.0, depth 3, world width 1024, and context 256. The probe prints each candidate and the chosen batch before the real fit, then reseeds to 1337. The run name comes from `--radius --float32`. Do not pass `--double`. Do not resume the float64 checkpoint.
+
+## Left off (27 Nov 2026, 18:40 -03)
+
+The 2060 keeps `r3_world_1024_radius_64bit`. Leave it running. Dashboard (port 8766) and TensorBoard (port 6006) stay stopped unless asked. The job to start is the float32 run, and only on the 5060 Ti:
+
+```bash
+mkdir -p projects/R3/runs
+uv run python projects/R3/train.py \
+  --r3-world-1024-vocab-255 \
+  --radius \
+  --float32 \
+  --fit-free-gb 1 \
+  --weight-decay 0 \
+  --steps 100000 \
+  --val-every 2000 \
+  2>&1 | tee projects/R3/runs/r3_world_1024_radius_32bit.log
+```
+
+That writes `projects/R3/runs/r3_world_1024_radius_32bit`. From a fresh clone: `git clone git@github.com:dscarmo/minGPT.git`, `git checkout r3gpt`, copy the repo `.env`, then `uv sync`. Never print `HF_TOKEN`. The first launch builds `byte255_full` if it is not already cached. If the CUDA wheel cannot see the 5060 Ti, stop. Do not fall back to fp16, bf16, or the CPU. The step-1 line should show `dtype float32` and about 1 GiB free. The first number that counts is still the step-2000 validation.
 
 At the 17:17 flush the logged train loss was 2.716 at step 1169. The lowest logged point was 2.690 at step 1159. The curve was 5.541 at step 9, 4.836 at 209, 3.091 at 409, 2.766 at 609, 2.738 at 809, 2.723 at 1009. Learning rate was 3.51e-4, still inside the 2,000-step warmup toward 6e-4. About 14 million tokens (batch 48, context 256). Throughput about 2.6k tok/s. No validation, checkpoint, or sample yet: the first check is step 2000. The loss is finite. This is not a result until that validation exists.
 
@@ -45,21 +64,17 @@ R3255 finished earlier the same day. Early stopping ended it at step 7667. Best 
 
 The 20k sweep is still the comparison for baseline, r3, and r3_14M. Do not rerun those three just to regenerate plots.
 
-What changed in the tree, still uncommitted:
+`r3gpt` on GitHub has the radius map, the residual-norm switch, `--radius`, `--double`, TensorBoard logging, and the dashboard. `2b32659` is the commit the 2060 process loaded. The float32 flag, the autocast split, and the batch probe are the commit after that. `projects/R3/train.py` logs with Lightning `TensorBoardLogger` (`runs/<name>/tb`). DVC Live is no longer constructed. `model.hparams["n_params"]` is set after the module is built. `projects/R3/dashboard.py` knows the name `r3_world_1024_radius_32bit`. The page does not poll; Reload fetches again. Do not open the dashboard or the TensorBoard UI unless asked.
 
-- `projects/R3/gpt.py` has the radius map and the residual-norm switch. `projects/R3/train.py` has `--radius` and `--double`. Both are uncommitted. The running process is using that code.
-- `projects/R3/train.py` logs with Lightning `TensorBoardLogger` (`runs/<name>/tb`). DVC Live is no longer constructed. `model.hparams["n_params"]` is set after the module is built.
-- `projects/R3/dashboard.py` and `projects/R3/dashboard.html` are the viewer. `uv run python projects/R3/dashboard.py` serves http://127.0.0.1:8766. It reads old DVC Live TSVs and new event files. The page does not poll; Reload fetches again. It was not running when the user left. Do not open the TensorBoard UI unless asked. TensorBoard was started on http://127.0.0.1:6006 for this run and then stopped.
-- `tensorboard` was added to the root `r3` group and to `projects/R3/pyproject.toml`. `uv.lock` moved with that. `dvclive` is still a dependency and is unused by training.
-- `projects/R3/run_all.sh` points at the dashboard instead of `dvclive/report.html`.
+`tensorboard` is in the root `r3` group and in `projects/R3/pyproject.toml`. `dvclive` is still a dependency and is unused by training. `projects/R3/run_all.sh` points at the dashboard instead of `dvclive/report.html`.
 
 The 20k numbers still live only in `projects/R3/runs/*/dvclive/` (gitignored). There is no `tb/` directory for those three runs. A later fit will create one beside the old TSVs. The dashboard prefers whichever source has the later step.
 
-Not done, and not implied: no diagnosis of the baseline climb or the r3_14M NaN, no learning-rate change, no second seed, no ablation of norm versus decay versus the exponent, no magnitude logging, no commit. Do not launch `run_all.sh`. The radius run is the job on the GPU.
+Not done, and not implied: no diagnosis of the baseline climb or the r3_14M NaN, no learning-rate change, no second seed, no ablation of norm versus decay versus the exponent, no magnitude logging. Do not launch `run_all.sh`. Do not launch the float32 run on the 2060.
 
 ## What R3 is
 
-A same-day screen for architectural changes against a traditional GPT-2 block, on one RTX 2060 Super (8 GB). Pre-norm, causal softmax attention through `F.scaled_dot_product_attention`, tanh-approx GELU, learned absolute positions, tied token embeddings. The intensity run is the exception: it drops LayerNorm on the width-3 stream. See Intensity.
+A same-day screen for architectural changes against a traditional GPT-2 block. The 20k sweep and the float64 radius run are on one RTX 2060 Super (8 GB). The float32 radius run is on an RTX 5060 Ti (16 GB). Pre-norm, causal softmax attention through `F.scaled_dot_product_attention`, tanh-approx GELU, learned absolute positions, tied token embeddings. The intensity run is the exception: it drops LayerNorm on the width-3 stream. See Intensity.
 
 Data is Hugging Face `roneneldan/TinyStories`. The GPT-2 runs use tokenizer `openai-community/gpt2` (vocab 50257, eos 50256), pack stories with `<|endoftext|>`, and store uint16 memmaps. Tag `full` is the whole corpus; `n{N}` is a debug slice and must not overwrite `full`. R3255 uses a separate `byte255_` tag: uint8 bytes, vocab 255, no unknown id, and a trailing newline instead of a special end token. Context is 256 for every run. Files live in `projects/R3/data/` (gitignored).
 
@@ -82,6 +97,8 @@ uv run python projects/R3/train.py --r3-world-1024-vocab-255
 - `r3` writes `projects/R3/runs/r3`. Same depth and heads, embedding size 3 (head 1), MLP 3 → 12 → 3. **0.15M**.
 - `r3_14M` writes `projects/R3/runs/r3_14M`. Attention stays in the width-3 stream. One shared `to_world` maps 3 → 1024. Where the MLP would be, each block runs its own causal self-attention in that 1024-d space (16 heads) and a private linear 1024 → 3 back onto the residual. Depth is searched to land near 14.21M. The finished run is **3 layers, 12.77M**.
 - `r3_world_1024_vocab_255` writes `projects/R3/runs/r3_world_1024_vocab_255`. Same width-3 attention and the same per-block 1024-d attention (3 layers, 16 heads). Both maps are shared: one 3 → 1024 and one 1024 → 3. Vocabulary is the 255 bytes, ids 0..254, no unknown token. The 100,000-step fit NaNed: train loss at step 5099, validation at the step-6000 check. Best validation before that was 2.94 at step 4000.
+- `r3_world_1024_radius_64bit` is that stack with `--radius --double`, weight decay 0, batch 48. It is the job on the 2060.
+- `r3_world_1024_radius_32bit` is the same stack with `--radius --float32` and `--fit-free-gb 1`. It is the job for the 5060 Ti.
 - `r3255` writes `projects/R3/runs/r3255`. Same pure width-3 block as `r3` (no world stream). Vocabulary is 255 bytes, ids 0..254, no unknown token. Batch defaults to 1440. Early stopping watches `val/loss` with patience 4. **1,980** parameters. Uniform loss is `ln(255)` ≈ 5.54.
 
 These were tried and dropped. Do not bring them back unless asked:
@@ -134,6 +151,6 @@ Median throughput after step 1000 is about 72k tok/s for the baseline, 112k for 
 
 ## Environment
 
-Torch in the lock is the CUDA 13 wheel. `torch.version.cuda` was 13.0 and the device was an RTX 2060 SUPER. fp16 autocast works. uv may warn that hardlinks fall back to copy (`UV_LINK_MODE=copy` silences it). That warning is harmless.
+Torch in the lock is the CUDA 13 wheel. `torch.version.cuda` was 13.0 and the 2060 device was an RTX 2060 SUPER. fp16 autocast works on that card. The 5060 Ti is Blackwell; `--float32` keeps matmul and cuDNN on IEEE float32 so TF32 does not turn the products back into 10-bit mantissas. uv may warn that hardlinks fall back to copy (`UV_LINK_MODE=copy` silences it). That warning is harmless.
 
 `projects/R3/data/` and `projects/R3/runs/` are gitignored. Do not commit `.env`, checkpoints, event files, or samples. Do not commit unless asked. Do not update git config.

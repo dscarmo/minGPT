@@ -159,19 +159,33 @@ class Block(nn.Module):
         return x
 
 
+def _loss_fp16_autocast(hidden: torch.Tensor) -> bool:
+    """Chunk the tied logits in fp16 only for mixed precision.
+
+    Full float32 leaves autocast off, so a float32 hidden state must stay float32.
+    Mixed precision can still hand the loss a float32 residual, and that path keeps the fp16 chunk.
+    The choice is stored on the autograd context because backward runs after autocast has closed.
+    """
+    if not hidden.is_cuda or hidden.dtype == torch.float64:
+        return False
+    if hidden.dtype == torch.float16:
+        return True
+    return torch.is_autocast_enabled()
+
+
 class _ChunkedCrossEntropy(torch.autograd.Function):
     """Cross-entropy tied to a weight matrix, one token-chunk of logits at a time."""
 
     @staticmethod
     def forward(ctx, hidden: torch.Tensor, weight: torch.Tensor, targets: torch.Tensor) -> torch.Tensor:
         ctx.save_for_backward(hidden, weight, targets)
+        ctx.use_amp = _loss_fp16_autocast(hidden)
         flat_h = hidden.detach().reshape(-1, hidden.size(-1))
         flat_y = targets.detach().reshape(-1)
-        # fp16 autocast is the 8 GB loss path. Float64 training keeps the sum in float64.
-        use_amp = hidden.is_cuda and hidden.dtype != torch.float64
+        # fp16 autocast is the 8 GB loss path. Float64 sums in float64. Full float32 sums in float32.
         acc_dtype = torch.float64 if hidden.dtype == torch.float64 else torch.float32
         total = torch.zeros((), device=hidden.device, dtype=acc_dtype)
-        with torch.no_grad(), torch.autocast("cuda", dtype=torch.float16, enabled=use_amp):
+        with torch.no_grad(), torch.autocast("cuda", dtype=torch.float16, enabled=ctx.use_amp):
             for start in range(0, flat_h.size(0), _CE_CHUNK):
                 logits = F.linear(flat_h[start:start + _CE_CHUNK], weight)
                 total = total + F.cross_entropy(logits, flat_y[start:start + _CE_CHUNK], reduction="sum")
@@ -186,7 +200,7 @@ class _ChunkedCrossEntropy(torch.autograd.Function):
         grad_w = torch.zeros_like(weight)
         flat_gh = grad_h.reshape(-1, hidden.size(-1))
         flat_h = hidden.reshape(-1, hidden.size(-1))
-        use_amp = hidden.is_cuda and hidden.dtype != torch.float64
+        use_amp = ctx.use_amp
         for start in range(0, n, _CE_CHUNK):
             h_ = flat_h[start:start + _CE_CHUNK].detach().requires_grad_(True)
             w_ = weight.detach().requires_grad_(True)

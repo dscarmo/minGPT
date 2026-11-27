@@ -5,6 +5,7 @@ From the repo root:
     uv run python projects/R3/train.py
     uv run python projects/R3/train.py --r3255
     uv run python projects/R3/train.py --r3-world-1024-vocab-255
+    uv run python projects/R3/train.py --r3-world-1024-vocab-255 --radius --float32 --fit-free-gb 1 --weight-decay 0 --steps 100000 --val-every 2000
 
 Scalars go to projects/R3/runs/<name>/tb as TensorBoard event files.
 Compare runs here, not in the TensorBoard UI:
@@ -79,6 +80,13 @@ def parse_args():
     p.add_argument("--prepare-only", action="store_true", help="tokenize and exit")
     p.add_argument("--sample-tokens", type=int, default=80, help="tokens to generate after each validation")
     p.add_argument("--double", action="store_true", help="train in float64. The default on a GPU stays fp16 mixed")
+    p.add_argument("--float32", action="store_true", help="train in IEEE float32. The default on a GPU stays fp16 mixed")
+    p.add_argument(
+        "--fit-free-gb",
+        type=float,
+        default=None,
+        help="with --float32, pick the largest batch that leaves about this many GiB free on the GPU",
+    )
     p.add_argument(
         "--radius",
         action="store_true",
@@ -147,10 +155,18 @@ class PeakMemory(Callback):
             return
         reserved = torch.cuda.max_memory_reserved() / 1024**3
         allocated = torch.cuda.max_memory_allocated() / 1024**3
+        free, total = torch.cuda.mem_get_info()
+        dtype = next(pl_module.parameters()).dtype
         extra = ""
-        if next(pl_module.parameters()).dtype == torch.float64:
+        if dtype == torch.float64:
             extra = ", dtype float64"
-        print(f"vram after step 1: reserved {reserved:.2f} GiB, allocated {allocated:.2f} GiB{extra}", flush=True)
+        elif dtype == torch.float32:
+            extra = ", dtype float32"
+        print(
+            f"vram after step 1: reserved {reserved:.2f} GiB, allocated {allocated:.2f} GiB, "
+            f"free {free / 1024**3:.2f} of {total / 1024**3:.2f} GiB{extra}",
+            flush=True,
+        )
 
 
 def _count_parameters(config: GPTConfig) -> int:
@@ -218,6 +234,119 @@ def build_config(block_size: int, r3: bool, r3_14m: bool, r3255: bool, r3_world:
     return best
 
 
+def _full_float32() -> None:
+    """IEEE float32. On Ampere and later the default matmul can be TF32, whose products keep 10 mantissa bits."""
+    torch.set_float32_matmul_precision("highest")
+    torch.backends.cuda.matmul.allow_tf32 = False
+    torch.backends.cudnn.allow_tf32 = False
+
+
+def _fit_batch_size(
+    config: GPTConfig,
+    lr: float,
+    weight_decay: float,
+    warmup: int,
+    steps: int,
+    leave_free_gb: float,
+) -> int:
+    """Largest batch whose training step leaves about leave_free_gb GiB unused on the card."""
+    device = torch.device("cuda")
+    leave = int(leave_free_gb * 1024**3)
+    model = LitGPT(
+        config,
+        lr=lr,
+        weight_decay=weight_decay,
+        warmup_steps=warmup,
+        max_steps=steps,
+    ).to(device)
+    model.train()
+    opt = model.configure_optimizers()["optimizer"]
+
+    def run_step(batch: int) -> int:
+        idx = torch.randint(0, config.vocab_size, (batch, config.block_size), device=device)
+        targets = torch.randint(0, config.vocab_size, (batch, config.block_size), device=device)
+        opt.zero_grad(set_to_none=True)
+        _logits, loss = model.model(idx, targets)
+        loss.backward()
+        torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+        opt.step()
+        torch.cuda.synchronize()
+        return torch.cuda.max_memory_reserved()
+
+    def measure(batch: int) -> int | None:
+        torch.cuda.empty_cache()
+        torch.cuda.reset_peak_memory_stats()
+        try:
+            return run_step(batch)
+        except RuntimeError as exc:
+            if "out of memory" not in str(exc).lower():
+                raise
+            opt.zero_grad(set_to_none=True)
+            torch.cuda.empty_cache()
+            return None
+
+    if measure(8) is None:
+        raise SystemExit("float32 probe ran out of memory at batch 8")
+    torch.cuda.empty_cache()
+    torch.cuda.reset_peak_memory_stats()
+    free, total = torch.cuda.mem_get_info()
+    base = torch.cuda.memory_reserved()
+    others = max(0, total - free - base)
+    budget = total - others - leave
+    if budget <= base:
+        raise SystemExit(
+            f"weights already reserve {base / 1024**3:.2f} GiB; "
+            f"leaving {leave_free_gb:g} GiB free leaves no room for a batch"
+        )
+
+    probe = 32
+    peak = measure(probe)
+    if peak is None or peak <= base:
+        raise SystemExit(f"float32 probe could not measure batch {probe}")
+    marginal = max(1, (peak - base) // probe)
+    batch = max(probe, int((budget - base) // marginal))
+    accepted = None
+    for _ in range(6):
+        peak = measure(batch)
+        if peak is None:
+            report = "out of memory"
+        else:
+            left = (total - others - peak) / 1024**3
+            report = f"reserved {peak / 1024**3:.2f} GiB, about {left:.2f} GiB left"
+        print(f"batch probe {batch}: {report}", flush=True)
+        if peak is None or peak > budget or peak <= base:
+            if peak is None or peak <= base:
+                nxt = max(1, int(batch * 0.7))
+            else:
+                slope = max(1, (peak - base) // batch)
+                nxt = int((budget - base) // slope)
+            if nxt >= batch:
+                nxt = batch - 1
+            if nxt < 1:
+                break
+            batch = nxt
+            continue
+        accepted = batch
+        gap = budget - peak
+        if gap <= int(0.5 * 1024**3):
+            break
+        marginal = max(1, (peak - base) // batch)
+        extra = int(gap // marginal)
+        if extra < 1:
+            break
+        batch += extra
+    del model, opt
+    torch.cuda.empty_cache()
+    torch.cuda.reset_peak_memory_stats()
+    if accepted is None:
+        raise SystemExit("float32 probe found no batch that leaves the requested free memory")
+    print(
+        f"batch: {accepted}  (leave about {leave_free_gb:g} GiB free on a {total / 1024**3:.2f} GiB card)",
+        flush=True,
+    )
+    return accepted
+
+
 def main():
     args = parse_args()
     chosen = sum(bool(flag) for flag in (args.r3, args.r3_14m, args.r3255, args.r3_world_1024_vocab_255))
@@ -225,14 +354,24 @@ def main():
         raise SystemExit("pass only one of --r3, --r3-14m, --r3255, and --r3-world-1024-vocab-255")
     if args.radius and not args.r3_world_1024_vocab_255:
         raise SystemExit("--radius requires --r3-world-1024-vocab-255")
+    if args.double and args.float32:
+        raise SystemExit("pass only one of --double and --float32")
+    if args.fit_free_gb is not None and not args.float32:
+        raise SystemExit("--fit-free-gb requires --float32")
+    if args.fit_free_gb is not None and args.fit_free_gb <= 0:
+        raise SystemExit("--fit-free-gb must be positive")
     byte_level = args.r3255 or args.r3_world_1024_vocab_255
     if args.batch_size is None:
         args.batch_size = R3255_BATCH if args.r3255 else 64
     if args.early_stop_patience is None:
         args.early_stop_patience = 4 if args.r3255 else 0
     if args.run_name is None:
-        if args.radius:
+        if args.radius and args.float32:
+            args.run_name = "r3_world_1024_radius_32bit"
+        elif args.radius and args.double:
             args.run_name = "r3_world_1024_radius_64bit"
+        elif args.radius:
+            args.run_name = "r3_world_1024_radius"
         elif args.r3_world_1024_vocab_255:
             args.run_name = "r3_world_1024_vocab_255"
         elif args.r3255:
@@ -255,6 +394,8 @@ def main():
         return
 
     run_dir = HERE / "runs" / args.run_name
+    if args.float32:
+        _full_float32()
     config = build_config(
         args.block_size,
         r3=args.r3,
@@ -263,6 +404,18 @@ def main():
         r3_world=args.r3_world_1024_vocab_255,
         radius=args.radius,
     )
+    if args.fit_free_gb is not None:
+        if not torch.cuda.is_available():
+            raise SystemExit("--fit-free-gb needs a GPU")
+        args.batch_size = _fit_batch_size(
+            config,
+            lr=args.lr,
+            weight_decay=args.weight_decay,
+            warmup=warmup,
+            steps=args.steps,
+            leave_free_gb=args.fit_free_gb,
+        )
+        L.seed_everything(args.seed, workers=True)
     n_params = _count_parameters(config)
     model = LitGPT(
         config,
@@ -333,10 +486,10 @@ def main():
     use_gpu = torch.cuda.is_available()
     if args.double:
         precision = "64-true"
-    elif use_gpu:
-        precision = "16-mixed"
-    else:
+    elif args.float32 or not use_gpu:
         precision = "32-true"
+    else:
+        precision = "16-mixed"
     print(f"precision: {precision}")
     trainer = L.Trainer(
         default_root_dir=str(run_dir),
