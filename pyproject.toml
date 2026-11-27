@@ -22,6 +22,7 @@ r3 = [
     "datasets",
     "dvclive",
     "lightning",
+    "tensorboard",
     "numpy",
     "python-dotenv",
     "transformers",

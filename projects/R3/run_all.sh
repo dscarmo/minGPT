@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # Baseline, r3, and r3_14M for the same number of steps.
-# On the 2060 the three runs together are about 5 hours. r3_14M is 3 layers
-# at about 0.21 seconds per step. Look the next day:
-# projects/R3/runs/<name>/dvclive/report.html
+# On the 2060 the three runs together are about 4 hours.
+# Scalars land in projects/R3/runs/<name>/tb.
+# Compare them with: uv run python projects/R3/dashboard.py
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"

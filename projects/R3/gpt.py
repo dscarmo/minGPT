@@ -33,6 +33,12 @@ class GPTConfig:
     # Shared map from the residual into a world space. Each block then runs its own attention there.
     world_dim: int | None = None
     world_heads: int = 16
+    # One shared map back from the world space. Otherwise each block has its own.
+    shared_from_world: bool = False
+    # LayerNorm on the residual stream: before each sublayer and before the logits.
+    residual_norm: bool = True
+    # Scale each shared world projection by a power of its input length.
+    token_radius: bool = False
     gradient_checkpointing: bool = False
 
 
@@ -92,7 +98,7 @@ class MLP(nn.Module):
             )
             self.inner_ln = nn.LayerNorm(config.world_dim)
             self.inner_attn = CausalSelfAttention(inner)
-            self.c_proj = nn.Linear(config.world_dim, config.n_embd)
+            self.c_proj = None if config.shared_from_world else nn.Linear(config.world_dim, config.n_embd)
             self.hidden = nn.ModuleList()
         else:
             dims = mlp_dimensions(config)
@@ -101,27 +107,55 @@ class MLP(nn.Module):
             self.hidden = nn.ModuleList(nn.Linear(dims[i], dims[i + 1]) for i in range(len(dims) - 2))
             self.c_proj = nn.Linear(dims[-2], dims[-1])
 
-    def forward(self, x: torch.Tensor, to_world: nn.Linear | None = None) -> torch.Tensor:
+    def forward(
+        self,
+        x: torch.Tensor,
+        to_world: nn.Linear | None = None,
+        from_world: nn.Linear | None = None,
+        to_alpha: torch.Tensor | None = None,
+        from_alpha: torch.Tensor | None = None,
+    ) -> torch.Tensor:
         if self.inner_attn is not None:
-            h = to_world(x)
+            h = radius_map(x, to_world, to_alpha) if to_alpha is not None else to_world(x)
             h = h + self.inner_attn(self.inner_ln(h))
-            return self.drop(self.c_proj(h))
+            proj = from_world if self.c_proj is None else self.c_proj
+            if from_alpha is not None:
+                return self.drop(radius_map(h, proj, from_alpha))
+            return self.drop(proj(h))
         for layer in self.hidden:
             x = self.act(layer(x))
         return self.drop(self.c_proj(x))
 
 
+def radius_map(x: torch.Tensor, proj: nn.Linear, alpha: torch.Tensor) -> torch.Tensor:
+    """h_i = (w_i · x) * ||x||^(α_i - 1) + b_i. α = 1 is the linear map."""
+    s = F.linear(x, proj.weight)
+    radius = torch.linalg.vector_norm(x, dim=-1, keepdim=True).clamp_min(1e-8)
+    h = s * radius.pow(alpha - 1)
+    if proj.bias is not None:
+        h = h + proj.bias
+    return h
+
+
 class Block(nn.Module):
     def __init__(self, config: GPTConfig):
         super().__init__()
-        self.ln_1 = nn.LayerNorm(config.n_embd)
+        self.ln_1 = nn.LayerNorm(config.n_embd) if config.residual_norm else None
         self.attn = CausalSelfAttention(config)
-        self.ln_2 = nn.LayerNorm(config.n_embd)
+        self.ln_2 = nn.LayerNorm(config.n_embd) if config.residual_norm else None
         self.mlp = MLP(config)
 
-    def forward(self, x: torch.Tensor, to_world: nn.Linear | None = None) -> torch.Tensor:
-        x = x + self.attn(self.ln_1(x))
-        x = x + self.mlp(self.ln_2(x), to_world)
+    def forward(
+        self,
+        x: torch.Tensor,
+        to_world: nn.Linear | None = None,
+        from_world: nn.Linear | None = None,
+        to_alpha: torch.Tensor | None = None,
+        from_alpha: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        x = x + self.attn(self.ln_1(x) if self.ln_1 is not None else x)
+        entered = self.ln_2(x) if self.ln_2 is not None else x
+        x = x + self.mlp(entered, to_world, from_world, to_alpha, from_alpha)
         return x
 
 
@@ -133,8 +167,10 @@ class _ChunkedCrossEntropy(torch.autograd.Function):
         ctx.save_for_backward(hidden, weight, targets)
         flat_h = hidden.detach().reshape(-1, hidden.size(-1))
         flat_y = targets.detach().reshape(-1)
-        total = torch.zeros((), device=hidden.device, dtype=torch.float32)
-        use_amp = hidden.is_cuda
+        # fp16 autocast is the 8 GB loss path. Float64 training keeps the sum in float64.
+        use_amp = hidden.is_cuda and hidden.dtype != torch.float64
+        acc_dtype = torch.float64 if hidden.dtype == torch.float64 else torch.float32
+        total = torch.zeros((), device=hidden.device, dtype=acc_dtype)
         with torch.no_grad(), torch.autocast("cuda", dtype=torch.float16, enabled=use_amp):
             for start in range(0, flat_h.size(0), _CE_CHUNK):
                 logits = F.linear(flat_h[start:start + _CE_CHUNK], weight)
@@ -150,7 +186,7 @@ class _ChunkedCrossEntropy(torch.autograd.Function):
         grad_w = torch.zeros_like(weight)
         flat_gh = grad_h.reshape(-1, hidden.size(-1))
         flat_h = hidden.reshape(-1, hidden.size(-1))
-        use_amp = hidden.is_cuda
+        use_amp = hidden.is_cuda and hidden.dtype != torch.float64
         for start in range(0, n, _CE_CHUNK):
             h_ = flat_h[start:start + _CE_CHUNK].detach().requires_grad_(True)
             w_ = weight.detach().requires_grad_(True)
@@ -171,14 +207,26 @@ class GPT(nn.Module):
         self.wte = nn.Embedding(config.vocab_size, config.n_embd)
         self.wpe = nn.Embedding(config.block_size, config.n_embd)
         self.to_world = nn.Linear(config.n_embd, config.world_dim) if config.world_dim else None
+        self.from_world = (
+            nn.Linear(config.world_dim, config.n_embd) if config.world_dim and config.shared_from_world else None
+        )
+        self.to_world_alpha = (
+            nn.Parameter(torch.ones(config.world_dim)) if config.world_dim and config.token_radius else None
+        )
+        self.from_world_alpha = (
+            nn.Parameter(torch.ones(config.n_embd))
+            if config.world_dim and config.shared_from_world and config.token_radius
+            else None
+        )
         self.drop = nn.Dropout(config.dropout)
         self.blocks = nn.ModuleList(Block(config) for _ in range(config.n_layer))
-        self.ln_f = nn.LayerNorm(config.n_embd)
+        self.ln_f = nn.LayerNorm(config.n_embd) if config.residual_norm else None
         self.apply(self._init_weights)
         # GPT-2 scales residual projections by 1/sqrt(2 * n_layer).
         scale = 0.02 / math.sqrt(2 * config.n_layer)
         for name, param in self.named_parameters():
-            if name.endswith("c_proj.weight"):
+            # Residual writes: each block's output projection, or the one shared world readout.
+            if name.endswith("c_proj.weight") or name == "from_world.weight":
                 nn.init.normal_(param, mean=0.0, std=scale)
 
     @staticmethod
@@ -201,10 +249,14 @@ class GPT(nn.Module):
         x = self.drop(self.wte(idx) + self.wpe(pos))
         for block in self.blocks:
             if self.training and self.config.gradient_checkpointing:
-                x = torch.utils.checkpoint.checkpoint(block, x, self.to_world, use_reentrant=False)
+                x = torch.utils.checkpoint.checkpoint(
+                    block, x, self.to_world, self.from_world, self.to_world_alpha, self.from_world_alpha,
+                    use_reentrant=False,
+                )
             else:
-                x = block(x, self.to_world)
-        x = self.ln_f(x)
+                x = block(x, self.to_world, self.from_world, self.to_world_alpha, self.from_world_alpha)
+        if self.ln_f is not None:
+            x = self.ln_f(x)
         # Tied with the token embedding. One parameter, not two.
         if targets is not None:
             loss = _ChunkedCrossEntropy.apply(x, self.wte.weight, targets)
@@ -227,9 +279,10 @@ class GPT(nn.Module):
 
 
 class LitGPT(L.LightningModule):
-    def __init__(self, config: GPTConfig, lr: float, weight_decay: float, warmup_steps: int, max_steps: int):
+    def __init__(self, config: GPTConfig, lr: float, weight_decay: float, warmup_steps: int, max_steps: int,
+                 n_params: int | None = None, batch_size: int | None = None, tokenizer: str | None = None):
         super().__init__()
-        self.save_hyperparameters({
+        saved = {
             "n_layer": config.n_layer,
             "n_head": config.n_head,
             "n_embd": config.n_embd,
@@ -240,13 +293,23 @@ class LitGPT(L.LightningModule):
             "mlp_widths": list(config.mlp_widths),
             "world_dim": config.world_dim,
             "world_heads": config.world_heads,
+            "shared_from_world": config.shared_from_world,
+            "residual_norm": config.residual_norm,
+            "token_radius": config.token_radius,
             "vocab_size": config.vocab_size,
             "dropout": config.dropout,
             "lr": lr,
             "weight_decay": weight_decay,
             "warmup_steps": warmup_steps,
             "max_steps": max_steps,
-        })
+        }
+        if n_params is not None:
+            saved["n_params"] = n_params
+        if batch_size is not None:
+            saved["batch_size"] = batch_size
+        if tokenizer is not None:
+            saved["tokenizer"] = tokenizer
+        self.save_hyperparameters(saved)
         self.model = GPT(config)
         self.lr = lr
         self.weight_decay = weight_decay
