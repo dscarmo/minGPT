@@ -138,7 +138,6 @@
 <script>
 const hidden = new Set();
 let payload = null;
-let firstLoad = true;
 let resizeTimer = 0;
 
 const fmt = (value) => value == null ? "NaN" : Number(value).toFixed(2);
@@ -161,7 +160,6 @@ function renderStats() {
   const root = document.getElementById("stats");
   root.replaceChildren();
   for (const run of payload.runs) {
-    if (hidden.has(run.name)) continue;
     const button = document.createElement("button");
     button.type = "button";
     button.className = "stat" + (hidden.has(run.name) ? " off" : "");
@@ -411,12 +409,6 @@ function render() {
 async function load() {
   const response = await fetch("/api/runs.json?t=" + Date.now());
   payload = await response.json();
-  if (firstLoad) {
-    for (const run of payload.runs) {
-      if (!run.default_on) hidden.add(run.name);
-    }
-    firstLoad = false;
-  }
   render();
 }
 

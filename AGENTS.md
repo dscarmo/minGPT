@@ -27,7 +27,7 @@ The exponent sits on the token length, not on the projected scalar. Per output c
 
 The code is in `projects/R3/gpt.py` (`radius_map`, `--radius`) and `projects/R3/train.py` (`--double`, `--float32`, `--fit-free-gb`). `--double` is Lightning `64-true`. `--float32` is Lightning `32-true` and turns TF32 off (`set_float32_matmul_precision("highest")`, and both CUDA and cuDNN `allow_tf32` flags). Omitting both on a GPU is still `16-mixed`. The chunked loss enables its fp16 autocast when mixed precision is already on, including when that path hands it a float32 residual. A float32 hidden state with autocast off stays float32 in the forward and the backward. The decision is saved on the autograd context.
 
-`r3_world_1024_radius_64bit` started 27 Nov 2026 at 15:46 (-03) on the 2060: float64, batch 48, weight decay 0, 100,000 steps, validation every 2,000. Step 1 reserved 5.44 GiB. It was still training at 17:17 (-03). Leave that process running. Do not start another GPU job on that card. Log: `projects/R3/runs/r3_world_1024_radius_64bit.log`. The process loaded commit `2b32659`. Later commits do not change it.
+`r3_world_1024_radius_64bit` started 27 Nov 2026 at 15:46 (-03) on the 2060: float64, batch 48, weight decay 0, 100,000 steps, validation every 2,000. Step 1 reserved 5.44 GiB. The process loaded commit `2b32659`. It stopped at 18:32 (-03) on 28 Nov, with no traceback and no NaN, around step 17,000 of 100,000. The last logged train loss is 2.630 at step 17009. Best train was 2.569 at step 15109. Best val was 2.615 at step 15999. The 2060 is free. Do not resume this run unless asked. Log: `projects/R3/runs/r3_world_1024_radius_64bit.log`.
 
 `r3_world_1024_radius_32bit` is the same recipe on the 5060 Ti. `--fit-free-gb 1` probes one training step and picks the largest batch that leaves about 1 GiB free, which on a 16 GB card is about 14–15 GiB for the process. The batch will not be 48. The step budget stays 100,000, so this run sees more tokens per step than the float64 run. A loss gap between them is dtype and batch together. Keep weight decay at 0, the learning rate at 6e-4, the gradient clip at 1.0, depth 3, world width 1024, and context 256. The probe prints each candidate and the chosen batch before the real fit, then reseeds to 1337. The run name comes from `--radius --float32`. Do not pass `--double`. Do not resume the float64 checkpoint.
 
@@ -37,7 +37,7 @@ The 5060 float32 radius run flattened. Validation was 2.698 at step 2000, 2.482 
 
 ## Left off (27 Nov 2026, 18:40 -03)
 
-The 2060 was still on `r3_world_1024_radius_64bit` when this note was written. The float32 launch below already ran on the 5060 Ti. Do not start it again.
+The 2060's `r3_world_1024_radius_64bit` process stopped at 18:32 on 28 Nov. The float32 launch below already ran on the 5060 Ti. Do not start it again.
 
 ```bash
 mkdir -p projects/R3/runs
@@ -54,7 +54,7 @@ uv run python projects/R3/train.py \
 
 That writes `projects/R3/runs/r3_world_1024_radius_32bit`. From a fresh clone: `git clone git@github.com:dscarmo/minGPT.git`, `git checkout r3gpt`, copy the repo `.env`, then `uv sync`. Never print `HF_TOKEN`. The first launch builds `byte255_full` if it is not already cached. If the CUDA wheel cannot see the 5060 Ti, stop. Do not fall back to fp16, bf16, or the CPU. The step-1 line should show `dtype float32` and about 1 GiB free. The first number that counts is still the step-2000 validation.
 
-At the 17:17 flush the logged train loss was 2.716 at step 1169. The lowest logged point was 2.690 at step 1159. The curve was 5.541 at step 9, 4.836 at 209, 3.091 at 409, 2.766 at 609, 2.738 at 809, 2.723 at 1009. Learning rate was 3.51e-4, still inside the 2,000-step warmup toward 6e-4. About 14 million tokens (batch 48, context 256). Throughput about 2.6k tok/s. No validation, checkpoint, or sample yet: the first check is step 2000. The loss is finite. This is not a result until that validation exists.
+The float64 radius run's validation stayed finite: 2.689 at step 2000, then 2.651, 2.637, 2.633, 2.623, 2.615, 2.617, and 2.615 at step 16000. Checkpoints are `best.ckpt` (17:15, the step-16000 check) and `last.ckpt` (16:35). Samples through `step_0016000.txt` are byte salad. About 210 million tokens. The early train curve, from the 17:17 flush, was 5.541 at step 9, 3.091 at 409, and 2.723 at 1009.
 
 Read that speed against the same world stack with residual LayerNorm and weight decay 0.1 (`r3_world_1024_vocab_255`, fp16, batch 64). That run was still at train loss 5.25 after about 10 million tokens, reached train 2.88 only around step 4419 (about 72 million tokens), validated at 2.94 at step 4000, and went NaN at train step 5099. The stopped full-norm float64 run was at 5.524 at step 89, the same slow start, so the speed is the missing residual norm and the missing decay, not the 64-bit multiply. Three changes are confounded: no LayerNorm on the width-3 stream, weight decay 0, and the radius exponents (they start at 1, and nothing logged says where they went). No residual magnitude and no inner-attention-write ratio were logged. A fast cross-entropy drop is what an unbounded magnitude does when the direction is roughly right, including if the 1024 attention is being quieted. Do not treat the train curve as evidence for the intensity claim. The step-2000 validation is the first number that can.
 
