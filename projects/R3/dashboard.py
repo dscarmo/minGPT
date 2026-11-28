@@ -36,6 +36,8 @@ COLORS = {
     "r3_world_1024_vocab_255_64bit": "#0e7490",
     "r3_world_1024_radius_64bit": "#9f1239",
     "r3_world_1024_radius_32bit": "#1d4ed8",
+    "baseline_100k": "#1e3a5f",
+    "r3_world_1024_nonorm_32bit": "#b45309",
     "smoke": "#a8a29e",
 }
 FALLBACK_COLORS = ("#3f4a3c", "#7c4a2d", "#44403c")
@@ -48,6 +50,8 @@ ORDER = {
     "r3_world_1024_vocab_255_64bit": 5,
     "r3_world_1024_radius_64bit": 6,
     "r3_world_1024_radius_32bit": 7,
+    "baseline_100k": 8,
+    "r3_world_1024_nonorm_32bit": 9,
 }
 
 

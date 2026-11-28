@@ -13,6 +13,8 @@ Compare runs here, not in the TensorBoard UI:
     uv run python projects/R3/dashboard.py
 """
 
+from __future__ import annotations
+
 import argparse
 import math
 import os
@@ -92,6 +94,11 @@ def parse_args():
         action="store_true",
         help="shared world maps scale by a learned power of the input length, and the width-3 stream has no LayerNorm",
     )
+    p.add_argument(
+        "--no-residual-norm",
+        action="store_true",
+        help="drop LayerNorm on the width-3 stream and keep the shared maps linear. Requires --r3-world-1024-vocab-255. --radius already drops that norm",
+    )
     return p.parse_args()
 
 
@@ -145,7 +152,7 @@ class SampleStories(Callback):
             pl_module.train()
         self.out_dir.mkdir(parents=True, exist_ok=True)
         path = self.out_dir / f"step_{trainer.global_step:07d}.txt"
-        path.write_text(text + "\n")
+        path.write_text(text + "\n", encoding="utf-8")
         print(f"\n--- sample @ {trainer.global_step} ---\n{text}\n")
 
 
@@ -196,8 +203,18 @@ def _count_parameters(config: GPTConfig) -> int:
     return n + config.n_layer * per_layer
 
 
-def build_config(block_size: int, r3: bool, r3_14m: bool, r3255: bool, r3_world: bool, radius: bool = False) -> GPTConfig:
+def build_config(
+    block_size: int,
+    r3: bool,
+    r3_14m: bool,
+    r3255: bool,
+    r3_world: bool,
+    radius: bool = False,
+    residual_norm: bool | None = None,
+) -> GPTConfig:
     if r3_world:
+        if residual_norm is None:
+            residual_norm = not radius
         return GPTConfig(
             block_size=block_size,
             n_embd=3,
@@ -206,7 +223,7 @@ def build_config(block_size: int, r3: bool, r3_14m: bool, r3255: bool, r3_world:
             world_dim=1024,
             world_heads=16,
             shared_from_world=True,
-            residual_norm=not radius,
+            residual_norm=residual_norm,
             token_radius=radius,
         )
     if r3255:
@@ -354,6 +371,8 @@ def main():
         raise SystemExit("pass only one of --r3, --r3-14m, --r3255, and --r3-world-1024-vocab-255")
     if args.radius and not args.r3_world_1024_vocab_255:
         raise SystemExit("--radius requires --r3-world-1024-vocab-255")
+    if args.no_residual_norm and not args.r3_world_1024_vocab_255:
+        raise SystemExit("--no-residual-norm requires --r3-world-1024-vocab-255")
     if args.double and args.float32:
         raise SystemExit("pass only one of --double and --float32")
     if args.fit_free_gb is not None and not args.float32:
@@ -372,6 +391,10 @@ def main():
             args.run_name = "r3_world_1024_radius_64bit"
         elif args.radius:
             args.run_name = "r3_world_1024_radius"
+        elif args.no_residual_norm and args.float32:
+            args.run_name = "r3_world_1024_nonorm_32bit"
+        elif args.no_residual_norm:
+            args.run_name = "r3_world_1024_nonorm"
         elif args.r3_world_1024_vocab_255:
             args.run_name = "r3_world_1024_vocab_255"
         elif args.r3255:
@@ -403,6 +426,7 @@ def main():
         r3255=args.r3255,
         r3_world=args.r3_world_1024_vocab_255,
         radius=args.radius,
+        residual_norm=not (args.radius or args.no_residual_norm),
     )
     if args.fit_free_gb is not None:
         if not torch.cuda.is_available():
@@ -440,8 +464,12 @@ def main():
             f"inner attn {config.world_dim}/{config.world_heads} heads  "
             f"shared {config.n_embd} -> {config.world_dim}, {back} {config.world_dim} -> {config.n_embd}"
         )
+        if not config.residual_norm:
+            detail += "  no residual norm"
         if config.token_radius:
-            detail += "  radius exponents on both shared maps, no residual norm"
+            detail += "  radius exponents on both shared maps"
+        elif config.shared_from_world:
+            detail += "  linear shared maps"
     else:
         detail = "mlp: " + " -> ".join(str(width) for width in mlp_dimensions(config))
     print(
