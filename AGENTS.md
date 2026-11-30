@@ -31,9 +31,32 @@ The code is in `projects/R3/gpt.py` (`radius_map`, `--radius`) and `projects/R3/
 
 `r3_world_1024_radius_32bit` is the same recipe on the 5060 Ti. `--fit-free-gb 1` probes one training step and picks the largest batch that leaves about 1 GiB free, which on a 16 GB card is about 14–15 GiB for the process. The batch will not be 48. The step budget stays 100,000, so this run sees more tokens per step than the float64 run. A loss gap between them is dtype and batch together. Keep weight decay at 0, the learning rate at 6e-4, the gradient clip at 1.0, depth 3, world width 1024, and context 256. The probe prints each candidate and the chosen batch before the real fit, then reseeds to 1337. The run name comes from `--radius --float32`. Do not pass `--double`. Do not resume the float64 checkpoint.
 
-## Left off (28 Nov 2026, 18:20 -03)
+## Left off (30 Nov 2026, 15:10 -03)
 
-The 5060 float32 radius run flattened. Validation was 2.698 at step 2000, 2.482 at step 57687, and 2.469 at step 87375. Samples stayed letter salad from the first check. Do not launch another copy of that recipe. The next jobs are on the Kubuntu 2060, in `projects/R3/run_100k.sh`: the original baseline for 100,000 steps (`baseline_100k`, fp16, weight decay 0.1, batch 64), then the world stack with the exponent removed and the other intensity choices kept (`r3_world_1024_nonorm_32bit`: `--no-residual-norm --float32 --fit-free-gb 1 --weight-decay 0`, no `--radius`). The script refuses to run outside Linux. On that machine use `uv run`, which syncs the lock and gets the Linux CUDA 13 torch. Do not pass `--no-sync` there, and do not install the Windows `cu130` wheel. `--no-sync` belongs only to the 5060 venv, where a local `torch==2.14.1+cu130` sits on top of the lock and `uv sync` would put the Windows CPU wheel back.
+`projects/R3/run_gpt2_100k.sh` is written and has not been launched. It runs two fresh 100k jobs on the 2060, one after the other, same batch. Do not start it unless asked. Do not point either name at `r3_world_1024_nonorm_32bit` or `baseline_100k`.
+
+Both are the nonorm world stack: width 3, shared maps, no residual LayerNorm, weight decay 0, IEEE float32, learning rate 6e-4, clip 1.0, validation every 2,000. The vocabulary is the GPT-2 list, 50,257. Logged `train/loss` and `val/loss` stay cross-entropy, so they sit on the baseline axis. Uniform loss is ln(50257) ≈ 10.83. The byte run's 2.51 is against ln(255) ≈ 5.54.
+
+1. `r3_world_1024_gpt2_32bit_nonorm` is cross-entropy only.
+2. `r3_world_1024_gpt2_32bit_nonorm_spread` subtracts `SPREAD` times the mean Euclidean distance between distinct token rows. `SPREAD` is 1 in the script, about 0.05 nats at initialization. The distance is logged as `train/embed_distance`. It is computed in strips of 512 rows. A 50,257² matrix is not allocated.
+
+The probe includes the distance strip and that batch is reused for the plain run, so the two see the same number of tokens. It will not be the byte run's 207. Float32 does not bound the embedding radius. The cross-entropy is the brake, and only when a more spread table makes the next token less likely. The rows are tied, so the same term also pushes the softmax weights apart and can sharpen a correct token. The gradient of a mean over 50,257 rows is at most `2 * SPREAD / 50257` on each row. At 1 that is about 4e-5, and at a random initialization the unit vectors cancel and it is smaller. Exact overlaps have no Euclidean direction. Raising `SPREAD` until the cloud actually moves makes the subtracted term larger than the cross-entropy once the mean distance is a few units.
+
+## Left off (30 Nov 2026, 11:20 -03)
+
+Both jobs in screen `100kruns` finished. The screen is sitting at a shell prompt. The 2060 is free. Do not launch `run_100k.sh` again.
+
+`baseline_100k` ran 28 Nov 19:16 to 29 Nov 02:34 (-03). fp16 mixed, weight decay 0.1, batch 64, warmup 2,000, 14.21M, seed 1337. Best validation 3.696 at step 1499, while warmup was still running. Train at that step was 3.605, and the train minimum was 3.541 at step 1779. Validation crossed ln(50257) ≈ 10.82 between steps 7999 (10.26) and 8499 (11.49), peaked at 29.95 at step 39929, and finished at 18.31 at step 99789. Train at step 39929 was 28.85 and the last train log was 18.63, so the climb is in the training distribution too. Top-k samples stay TinyStories-shaped at the peak and at the end. The 20k sweep's climb was the same failure on a shorter budget. The cause is still open. Do not treat a fluent sample as evidence the loss recovered.
+
+`r3_world_1024_nonorm_32bit` ran 29 Nov 02:34 to 30 Nov 02:54 (-03). The probe chose batch 207 (5.42 GiB reserved at step 1, 1.46 GiB free). Float32, weight decay 0, no residual LayerNorm, `token_radius` false, 12.61M. It stayed finite for all 100,000 steps. Validation 2.708 at step 1999, 2.599 at step 15999, best 2.508 at step 97897, last 2.519 at step 99897. One spike to 2.844 at step 21999, with train 2.743 at step 22009, back near 2.57 by step 24000. Samples are letter salad at step 2000 and at step 99898. Median throughput after step 1000 was about 64k tok/s. Uniform loss for this vocab is ln(255) ≈ 5.54.
+
+That early curve matches the stopped float64 radius run at the same step, despite batch 207 against batch 48. Train at step 1009 was 2.722 here and 2.723 on the radius run. The exponent is not what made the loss drop. The radius checkpoint's `to_world_alpha` had moved (mean 0.88, about 18% of channels more than 0.2 from 1) and `from_world_alpha` sat near 0.75, 0.79, 0.75, and the losses still matched. A loss gap against the 5060 radius run (2.469 at step 87375) is still batch and machine together. Do not read 2.51 as evidence for the intensity claim.
+
+A CPU forward of the nonorm best checkpoint on 32 random validation windows (seed 0, loss 2.529 on that slice) does not match the untrained toy. Layer 0's residual RMS is 0.28 and the lift RMS is 0.07, but the 1024 attention write is RMS 32, about 440 times the lift, and `from_world` returns a write of RMS 169. Layers 1 and 2 then see residual RMS 169 and 78. Their inner-attention writes (19 and 7.8) are the same order as their lifts (29 and 9.4), not a few percent of them. The width-3 attention writes are 0.04, 13.5, and 24. Training grew the attention projections. The same slice on the radius best checkpoint has residual RMS 0.12, 45, and 30 entering the three blocks, and inner-attention writes of RMS 58, 11, and 6.
+
+The token table is almost a line. On the nonorm best checkpoint, one principal axis holds 98.3% of centered token variance. 162 of 255 rows sit at length 2.65, all on the same side of that axis. The short rows are the common letters (`f` 0.06 through `t` 0.12). Position 0 has length 3.53 and the other positions sit near 0.08. The radius best checkpoint has the same shape at a smaller cap (159 rows at length 1.47, common letters short). `r3255` best is the other way around: 153 rows shorter than 0.25, and the long rows are space and `e t a o h i s`, up to length 5.41, still with essentially one axis. Width 3 is not being used as a volume.
+
+The 5060 float32 radius run had already flattened: validation 2.698 at step 2000, 2.482 at step 57687, and 2.469 at step 87375, letter salad throughout. Do not launch another copy of that recipe. `run_100k.sh` is the script that just finished. It refuses to run outside Linux. On the 2060 use `uv run`. Do not pass `--no-sync` there, and do not install the Windows `cu130` wheel. `--no-sync` belongs only to the 5060 venv.
 
 ## Left off (27 Nov 2026, 18:40 -03)
 
@@ -134,10 +157,10 @@ DVC Live's HTML report is one run at a time, pulls Vega from a CDN, and goes bla
 Compare runs with:
 
 ```bash
-uv run python projects/R3/dashboard.py
+./projects/R3/serve.sh
 ```
 
-That serves http://127.0.0.1:8766. `predict.py` is the next-token page on port 8765, so the two can run together. The dashboard reads TensorBoard events, and it still reads the DVC Live TSVs from the 20k sweep. Those TSV steps are stored one short of the sample filename (499 vs `step_0000500`); the dashboard adds 1.
+That serves http://127.0.0.1:8766. Runs are at `/` and the width-3 embeddings at `/embeddings` on that same port, so one forward covers both. `cloud_predict.py` starts that same server rather than a second port. Under each training sample the page also shows a greedy decode, temperature 0, from `best.ckpt` and `last.ckpt`: 80 argmax tokens from “Once upon a time”, on CPU, cached in `runs/<name>/greedy/`. The training sample remains temperature 0.8, top-k 40. `predict.py` is a separate next-token page on port 8765. The dashboard reads TensorBoard events, and it still reads the DVC Live TSVs from the 20k sweep. Those TSV steps are stored one short of the sample filename (499 vs `step_0000500`); the dashboard adds 1.
 
 `dvclive` is still listed in the dependency group so the old files stay easy to open. Training no longer imports it.
 

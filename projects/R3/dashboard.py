@@ -1,13 +1,14 @@
-"""One page for every run under projects/R3/runs.
+"""One server for the run dashboard and the width-3 embeddings.
 
 From the repo root:
 
-    uv run python projects/R3/dashboard.py
+    ./projects/R3/serve.sh
 
-Training writes TensorBoard event files. This process only reads them.
-The TensorBoard web UI is not started. Older runs that only have DVC Live
-TSVs are read from those files, with the logged step shifted by +1 so it
-matches the sample filenames (500, 1000, … instead of 499, 999, …).
+Runs are at / and embeddings at /embeddings, both on port 8766. Training
+writes TensorBoard event files. This process only reads them. The TensorBoard
+web UI is not started. Older runs that only have DVC Live TSVs are read from
+those files, with the logged step shifted by +1 so it matches the sample
+filenames (500, 1000, … instead of 499, 999, …).
 """
 
 from __future__ import annotations
@@ -16,11 +17,13 @@ import argparse
 import json
 import math
 from datetime import datetime
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import urlparse
+from urllib.parse import parse_qs, urlparse
 
 import yaml
+
+from cloud_predict import Handler as CloudHandler, greedy_sample
 
 HERE = Path(__file__).resolve().parent
 RUNS = HERE / "runs"
@@ -38,6 +41,8 @@ COLORS = {
     "r3_world_1024_radius_32bit": "#1d4ed8",
     "baseline_100k": "#1e3a5f",
     "r3_world_1024_nonorm_32bit": "#b45309",
+    "r3_world_1024_gpt2_32bit_nonorm": "#0f766e",
+    "r3_world_1024_gpt2_32bit_nonorm_spread": "#7c3aed",
     "smoke": "#a8a29e",
 }
 FALLBACK_COLORS = ("#3f4a3c", "#7c4a2d", "#44403c")
@@ -52,6 +57,8 @@ ORDER = {
     "r3_world_1024_radius_32bit": 7,
     "baseline_100k": 8,
     "r3_world_1024_nonorm_32bit": 9,
+    "r3_world_1024_gpt2_32bit_nonorm": 10,
+    "r3_world_1024_gpt2_32bit_nonorm_spread": 11,
 }
 
 
@@ -112,6 +119,8 @@ def _canonical(tag: str) -> str | None:
         return "train_loss"
     if "tokens_per_s" in name:
         return "tokens_per_s"
+    if name in ("train/embed_distance", "train/embed_distance_step") or name.endswith("train/embed_distance"):
+        return "embed_distance"
     if name.endswith("lr-AdamW/pg1") or name.endswith("/pg1"):
         return "lr"
     return None
@@ -247,6 +256,9 @@ def _describe(params: dict, logged: str | None) -> str:
         extra += f"batch: {batch}  "
     if isinstance(vocab, int) and vocab != 50257:
         extra += f"vocab: {vocab}  "
+    spread = params.get("embed_spread")
+    if spread:
+        extra += f"embed spread: {spread:g}  "
     if world:
         back = "shared" if params.get("shared_from_world") else "private"
         return (
@@ -354,6 +366,7 @@ def _one(run_dir: Path, logged: str | None, duration: int | None) -> dict | None
         best_step, best = min(finite_val, key=lambda item: item[1])
     if val_rows:
         final_step, final = val_rows[-1]
+    dist_rows = series.get("embed_distance", [])
     speed_rows = series.get("tokens_per_s", [])
     speed_values = [value for step, value in speed_rows if value is not None and step >= 1000]
     if not speed_values:
@@ -380,6 +393,7 @@ def _one(run_dir: Path, logged: str | None, duration: int | None) -> dict | None
         "scalars": {
             "val_loss": _pack(val_rows, 4),
             "train_loss": _pack(_bucket_mean(train_rows), 4),
+            "embed_distance": _pack(_bucket_mean(dist_rows), 4),
         },
         "_val_rows": val_rows,
     }
@@ -428,36 +442,38 @@ def _payload() -> bytes:
     return json.dumps(collect(), allow_nan=False).encode()
 
 
-class Handler(BaseHTTPRequestHandler):
+class Handler(CloudHandler):
     def do_GET(self):
         path = urlparse(self.path).path
         if path == "/api/runs.json":
-            body = _payload()
-            mime = "application/json"
-        elif path in ("/", "/dashboard.html"):
-            body = PAGE.read_bytes()
-            mime = "text/html; charset=utf-8"
-        else:
-            self.send_error(404)
+            self._send(200, _payload(), "application/json")
             return
-        self.send_response(200)
-        self.send_header("Content-Type", mime)
-        self.send_header("Content-Length", str(len(body)))
-        self.send_header("Cache-Control", "no-store")
-        self.end_headers()
-        self.wfile.write(body)
+        if path in ("/", "/dashboard.html"):
+            self._send(200, PAGE.read_bytes(), "text/html; charset=utf-8")
+            return
+        if path == "/api/greedy":
+            query = parse_qs(urlparse(self.path).query)
+            try:
+                payload = greedy_sample(query.get("run", [""])[0], query.get("which", ["best"])[0])
+            except Exception as exc:
+                self._json(400, {"error": str(exc)})
+                return
+            self._json(200, payload)
+            return
+        super().do_GET()
 
     def log_message(self, fmt, *args):
-        print(f"{self.address_string()} {fmt % args}")
+        print(f"{self.address_string()} {fmt % args}", flush=True)
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Serve the R3 run dashboard")
+    parser = argparse.ArgumentParser(description="Serve the R3 runs and the width-3 embeddings on one port")
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8766)
     args = parser.parse_args()
     server = ThreadingHTTPServer((args.host, args.port), Handler)
     print(f"http://{args.host}:{args.port}", flush=True)
+    print(f"http://{args.host}:{args.port}/embeddings", flush=True)
     try:
         server.serve_forever()
     except KeyboardInterrupt:

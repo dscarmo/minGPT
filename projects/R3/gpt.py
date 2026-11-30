@@ -13,6 +13,8 @@ from torch.nn import functional as F
 # Vocab logits are [batch, time, 50257]. Materializing that tensor in fp32 is about
 # 1.5 GB at batch 32 and does not fit beside the backward pass on an 8 GB card.
 _CE_CHUNK = 2048
+# One strip of a 50,257-row table. The full distance matrix would be about 10 GiB.
+_PAIR_CHUNK = 512
 
 
 @dataclass
@@ -213,6 +215,51 @@ class _ChunkedCrossEntropy(torch.autograd.Function):
         return grad_h * grad_output, grad_w * grad_output, None
 
 
+class _MeanPairwiseDistance(torch.autograd.Function):
+    """Mean Euclidean distance between distinct rows.
+
+    Forward and backward each keep one strip of pairs. A row that lands on
+    another row has no direction, so that pair contributes nothing.
+    """
+
+    @staticmethod
+    def forward(ctx, weight: torch.Tensor) -> torch.Tensor:
+        ctx.save_for_backward(weight)
+        n = weight.shape[0]
+        total = weight.new_zeros(())
+        for start in range(0, n, _PAIR_CHUNK):
+            total = total + torch.cdist(weight[start:start + _PAIR_CHUNK], weight).sum()
+        ctx.n = n
+        return total / (n * (n - 1))
+
+    @staticmethod
+    def backward(ctx, grad_output: torch.Tensor):
+        (weight,) = ctx.saved_tensors
+        n = ctx.n
+        grad = torch.zeros_like(weight)
+        scale = grad_output / (n * (n - 1))
+        for start in range(0, n, _PAIR_CHUNK):
+            stop = min(start + _PAIR_CHUNK, n)
+            diff = weight[start:stop, None, :] - weight[None, :, :]
+            dist = diff.norm(dim=-1)
+            inv = torch.where(dist > 0, dist.clamp_min(1e-12).reciprocal(), 0)
+            unit = diff * inv.unsqueeze(-1)
+            # Each unordered pair is stored twice, and both copies push the same way.
+            grad[start:stop] = grad[start:stop] + unit.sum(dim=1) * scale
+            grad = grad - unit.sum(dim=0) * scale
+        return grad
+
+
+def mean_pairwise_l2(weight: torch.Tensor) -> torch.Tensor:
+    """Mean distance between token rows. The 50k case stays one strip at a time."""
+    if weight.shape[0] < 2:
+        return weight.new_zeros(())
+    compute = weight if weight.dtype == torch.float64 else weight.to(dtype=torch.float32)
+    device_type = "cuda" if compute.is_cuda else "cpu"
+    with torch.autocast(device_type=device_type, enabled=False):
+        return _MeanPairwiseDistance.apply(compute)
+
+
 class GPT(nn.Module):
     def __init__(self, config: GPTConfig):
         super().__init__()
@@ -279,22 +326,29 @@ class GPT(nn.Module):
         return logits, None
 
     @torch.no_grad()
-    def generate(self, idx: torch.Tensor, max_new_tokens: int, temperature: float = 0.8, top_k: int = 40):
+    def generate(self, idx: torch.Tensor, max_new_tokens: int, temperature: float = 0.8, top_k: int | None = 40):
+        """Draw tokens. Temperature 0 is greedy: the argmax, with no top-k and no division."""
         for _ in range(max_new_tokens):
             idx_cond = idx if idx.size(1) <= self.block_size else idx[:, -self.block_size:]
             logits, _ = self(idx_cond)
-            logits = logits[:, -1, :] / temperature
-            if top_k is not None:
-                values, _ = torch.topk(logits, min(top_k, logits.size(-1)))
-                logits = logits.masked_fill(logits < values[:, [-1]], float("-inf"))
-            probs = F.softmax(logits, dim=-1)
-            idx = torch.cat((idx, torch.multinomial(probs, num_samples=1)), dim=1)
+            logits = logits[:, -1, :]
+            if temperature == 0:
+                nxt = logits.argmax(dim=-1, keepdim=True)
+            else:
+                logits = logits / temperature
+                if top_k is not None:
+                    values, _ = torch.topk(logits, min(top_k, logits.size(-1)))
+                    logits = logits.masked_fill(logits < values[:, [-1]], float("-inf"))
+                probs = F.softmax(logits, dim=-1)
+                nxt = torch.multinomial(probs, num_samples=1)
+            idx = torch.cat((idx, nxt), dim=1)
         return idx
 
 
 class LitGPT(L.LightningModule):
     def __init__(self, config: GPTConfig, lr: float, weight_decay: float, warmup_steps: int, max_steps: int,
-                 n_params: int | None = None, batch_size: int | None = None, tokenizer: str | None = None):
+                 n_params: int | None = None, batch_size: int | None = None, tokenizer: str | None = None,
+                 embed_spread: float = 0.0):
         super().__init__()
         saved = {
             "n_layer": config.n_layer,
@@ -311,6 +365,7 @@ class LitGPT(L.LightningModule):
             "residual_norm": config.residual_norm,
             "token_radius": config.token_radius,
             "vocab_size": config.vocab_size,
+            "embed_spread": embed_spread,
             "dropout": config.dropout,
             "lr": lr,
             "weight_decay": weight_decay,
@@ -329,14 +384,20 @@ class LitGPT(L.LightningModule):
         self.weight_decay = weight_decay
         self.warmup_steps = warmup_steps
         self.max_steps = max_steps
+        self.embed_spread = float(embed_spread)
 
     def forward(self, idx, targets=None):
         return self.model(idx, targets)
 
     def training_step(self, batch, batch_idx):
         _logits, loss = self.model(*batch)
+        # The logged loss stays cross-entropy, so a spread run can sit on the same axis.
         self.log("train/loss", loss, on_step=True, on_epoch=False, prog_bar=True)
-        return loss
+        if not self.embed_spread:
+            return loss
+        distance = mean_pairwise_l2(self.model.wte.weight)
+        self.log("train/embed_distance", distance, on_step=True, on_epoch=False)
+        return loss - self.embed_spread * distance
 
     def validation_step(self, batch, batch_idx):
         _logits, loss = self.model(*batch)

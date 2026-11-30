@@ -34,7 +34,7 @@ from lightning.pytorch.callbacks import Callback, EarlyStopping, LearningRateMon
 from lightning.pytorch.loggers import TensorBoardLogger
 
 from data import BYTE_VOCAB, TOKENIZER_NAME, load_hf_token, make_loaders, prepare
-from gpt import GPTConfig, LitGPT, mlp_dimensions
+from gpt import GPTConfig, LitGPT, mean_pairwise_l2, mlp_dimensions
 
 # Largest pure-R3 batch (width 3, 3 layers, 3 heads, context 256, vocab 255)
 # that finished a real training step on this RTX 2060 Super. Head dim is 1, so
@@ -66,9 +66,25 @@ def parse_args():
     p.add_argument("--r3-14m", action="store_true", help="width-3 attention, shared map to 1024, then a private self-attention in that space")
     p.add_argument("--r3255", action="store_true", help="pure width-3 model; vocabulary is the 255 bytes, with no unknown token")
     p.add_argument(
+        "--r3-world-1024",
+        action="store_true",
+        help="width-3 attention, shared maps both ways between 3 and 1024, private attention in that space, GPT-2 vocabulary",
+    )
+    p.add_argument(
         "--r3-world-1024-vocab-255",
         action="store_true",
         help="width-3 attention, shared maps both ways between 3 and 1024, private attention in that space, 255-byte vocabulary",
+    )
+    p.add_argument(
+        "--embed-spread",
+        type=float,
+        default=0.0,
+        help="subtract this times the mean pairwise distance of the width-3 token table. 0 leaves training as cross-entropy. The logged loss stays cross-entropy either way",
+    )
+    p.add_argument(
+        "--probe-only",
+        action="store_true",
+        help="with --fit-free-gb, print the chosen batch and exit",
     )
     p.add_argument(
         "--early-stop-patience",
@@ -97,7 +113,7 @@ def parse_args():
     p.add_argument(
         "--no-residual-norm",
         action="store_true",
-        help="drop LayerNorm on the width-3 stream and keep the shared maps linear. Requires --r3-world-1024-vocab-255. --radius already drops that norm",
+        help="drop LayerNorm on the width-3 stream and keep the shared maps linear. Requires a world-1024 model. --radius already drops that norm",
     )
     return p.parse_args()
 
@@ -211,6 +227,7 @@ def build_config(
     r3_world: bool,
     radius: bool = False,
     residual_norm: bool | None = None,
+    world_byte: bool = False,
 ) -> GPTConfig:
     if r3_world:
         if residual_norm is None:
@@ -219,7 +236,7 @@ def build_config(
             block_size=block_size,
             n_embd=3,
             n_layer=3,
-            vocab_size=BYTE_VOCAB,
+            vocab_size=BYTE_VOCAB if world_byte else 50257,
             world_dim=1024,
             world_heads=16,
             shared_from_world=True,
@@ -265,6 +282,7 @@ def _fit_batch_size(
     warmup: int,
     steps: int,
     leave_free_gb: float,
+    embed_spread: float = 0.0,
 ) -> int:
     """Largest batch whose training step leaves about leave_free_gb GiB unused on the card."""
     device = torch.device("cuda")
@@ -275,6 +293,7 @@ def _fit_batch_size(
         weight_decay=weight_decay,
         warmup_steps=warmup,
         max_steps=steps,
+        embed_spread=embed_spread,
     ).to(device)
     model.train()
     opt = model.configure_optimizers()["optimizer"]
@@ -284,6 +303,8 @@ def _fit_batch_size(
         targets = torch.randint(0, config.vocab_size, (batch, config.block_size), device=device)
         opt.zero_grad(set_to_none=True)
         _logits, loss = model.model(idx, targets)
+        if embed_spread:
+            loss = loss - embed_spread * mean_pairwise_l2(model.model.wte.weight)
         loss.backward()
         torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
         opt.step()
@@ -366,13 +387,18 @@ def _fit_batch_size(
 
 def main():
     args = parse_args()
-    chosen = sum(bool(flag) for flag in (args.r3, args.r3_14m, args.r3255, args.r3_world_1024_vocab_255))
+    world = args.r3_world_1024 or args.r3_world_1024_vocab_255
+    chosen = sum(bool(flag) for flag in (args.r3, args.r3_14m, args.r3255, args.r3_world_1024, args.r3_world_1024_vocab_255))
     if chosen > 1:
-        raise SystemExit("pass only one of --r3, --r3-14m, --r3255, and --r3-world-1024-vocab-255")
-    if args.radius and not args.r3_world_1024_vocab_255:
-        raise SystemExit("--radius requires --r3-world-1024-vocab-255")
-    if args.no_residual_norm and not args.r3_world_1024_vocab_255:
-        raise SystemExit("--no-residual-norm requires --r3-world-1024-vocab-255")
+        raise SystemExit("pass only one of --r3, --r3-14m, --r3255, --r3-world-1024, and --r3-world-1024-vocab-255")
+    if args.radius and not world:
+        raise SystemExit("--radius requires --r3-world-1024 or --r3-world-1024-vocab-255")
+    if args.no_residual_norm and not world:
+        raise SystemExit("--no-residual-norm requires --r3-world-1024 or --r3-world-1024-vocab-255")
+    if args.embed_spread < 0:
+        raise SystemExit("--embed-spread must be >= 0")
+    if args.probe_only and args.fit_free_gb is None:
+        raise SystemExit("--probe-only requires --fit-free-gb")
     if args.double and args.float32:
         raise SystemExit("pass only one of --double and --float32")
     if args.fit_free_gb is not None and not args.float32:
@@ -385,7 +411,15 @@ def main():
     if args.early_stop_patience is None:
         args.early_stop_patience = 4 if args.r3255 else 0
     if args.run_name is None:
-        if args.radius and args.float32:
+        if args.r3_world_1024:
+            args.run_name = "r3_world_1024_gpt2"
+            if args.float32:
+                args.run_name += "_32bit"
+            if args.no_residual_norm:
+                args.run_name += "_nonorm"
+            if args.embed_spread:
+                args.run_name += "_spread"
+        elif args.radius and args.float32:
             args.run_name = "r3_world_1024_radius_32bit"
         elif args.radius and args.double:
             args.run_name = "r3_world_1024_radius_64bit"
@@ -424,10 +458,13 @@ def main():
         r3=args.r3,
         r3_14m=args.r3_14m,
         r3255=args.r3255,
-        r3_world=args.r3_world_1024_vocab_255,
+        r3_world=world,
         radius=args.radius,
         residual_norm=not (args.radius or args.no_residual_norm),
+        world_byte=args.r3_world_1024_vocab_255,
     )
+    if args.embed_spread and config.n_embd != 3:
+        raise SystemExit("--embed-spread is for the width-3 token table")
     if args.fit_free_gb is not None:
         if not torch.cuda.is_available():
             raise SystemExit("--fit-free-gb needs a GPU")
@@ -438,8 +475,11 @@ def main():
             warmup=warmup,
             steps=args.steps,
             leave_free_gb=args.fit_free_gb,
+            embed_spread=args.embed_spread,
         )
         L.seed_everything(args.seed, workers=True)
+    if args.probe_only:
+        return
     n_params = _count_parameters(config)
     model = LitGPT(
         config,
@@ -450,6 +490,7 @@ def main():
         n_params=n_params,
         batch_size=args.batch_size,
         tokenizer="byte255" if byte_level else TOKENIZER_NAME,
+        embed_spread=args.embed_spread,
     )
     counted = model.model.num_parameters()
     if counted != n_params:
@@ -472,11 +513,24 @@ def main():
             detail += "  linear shared maps"
     else:
         detail = "mlp: " + " -> ".join(str(width) for width in mlp_dimensions(config))
+    if args.embed_spread:
+        detail += f"  embed spread {args.embed_spread:g}"
     print(
         f"parameters: {count}  width: {config.n_embd}  "
         f"layers: {config.n_layer}  heads: {config.n_head}  vocab: {config.vocab_size}  "
         f"batch: {args.batch_size}  uniform: {math.log(config.vocab_size):.2f}  {detail}"
     )
+    if args.embed_spread:
+        with torch.no_grad():
+            dist0 = float(mean_pairwise_l2(model.model.wte.weight))
+        print(
+            f"embed spread: coefficient {args.embed_spread:g}  "
+            f"init mean distance {dist0:.4f}  "
+            f"subtracts {args.embed_spread * dist0:.4f} nats  "
+            f"per-row gradient at most {2 * args.embed_spread / config.vocab_size:.3e}  "
+            f"logged loss is cross-entropy",
+            flush=True,
+        )
     logger = TensorBoardLogger(save_dir=run_dir, name="tb", default_hp_metric=False)
     print(f"log: {logger.log_dir}")
     ckpt_dir = run_dir / "checkpoints"

@@ -1,22 +1,22 @@
 """CPU view of width-3 embeddings, and a next-token sample that stays off the GPU.
 
 Any checkpoint whose embedding width is 3 can be selected. The page is served
-from this file, so a clone has the viewer. From the repo root:
+by the same process as the run dashboard, at /embeddings on port 8766:
 
-    uv run python projects/R3/cloud_predict.py
+    uv run python projects/R3/dashboard.py
 
-On the Windows checkout, where the lock's torch wheel is the CPU build and a
-local cu130 wheel is installed, launch with `uv run --no-sync` instead.
+This module still holds the embedding routes. Running it directly starts that
+same server. On the Windows checkout, where the lock's torch wheel is the CPU
+build and a local cu130 wheel is installed, launch with `uv run --no-sync`.
 """
 
 from __future__ import annotations
 
-import argparse
 import json
 import os
 import sys
 import threading
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
@@ -31,8 +31,6 @@ sys.path.insert(0, str(HERE))
 from gpt import GPT, GPTConfig
 
 RUNS = HERE / "runs"
-HOST = "127.0.0.1"
-PORT = 8777
 WHITESPACE = {9, 10, 13, 32}
 MAX_NEW_BYTES = 64
 
@@ -110,8 +108,8 @@ def _checkpoint_path(run: str, which: str) -> Path:
 
 def _config_from(hp: dict) -> GPTConfig:
     width = int(hp.get("n_embd") or 0)
-    if width != 3:
-        raise ValueError(f"embedding width is {width}, not 3")
+    if width <= 0:
+        raise ValueError(f"embedding width is {width}")
     return GPTConfig(
         n_layer=hp["n_layer"],
         n_head=hp["n_head"],
@@ -162,6 +160,78 @@ def _load_checkpoint(run: str, which: str):
     with _lock:
         _loaded = loaded
     return loaded
+
+
+_GREEDY_PROMPT = "Once upon a time"
+_GREEDY_TOKENS = 80
+_greedy_lock = threading.Lock()
+
+
+def _cached_greedy(path: Path, stamp: int, tokens: int) -> dict | None:
+    if not path.is_file():
+        return None
+    try:
+        saved = json.loads(path.read_text())
+    except (OSError, json.JSONDecodeError):
+        return None
+    if saved.get("mtime_ns") != stamp or saved.get("tokens") != tokens:
+        return None
+    payload = saved.get("payload")
+    return payload if isinstance(payload, dict) else None
+
+
+def greedy_sample(run: str, which: str, tokens: int = _GREEDY_TOKENS) -> dict:
+    """Argmax continuation of the saved checkpoint.
+
+    Temperature 0 takes the most likely token at every step. The training
+    samples are a different draw: temperature 0.8, top-k 40.
+    """
+    ckpt = _checkpoint_path(run, which)
+    stamp = ckpt.stat().st_mtime_ns
+    cache = ckpt.parents[1] / "greedy" / f"{which}.json"
+    cached = _cached_greedy(cache, stamp, tokens)
+    if cached is not None:
+        return cached
+    with _greedy_lock:
+        cached = _cached_greedy(cache, stamp, tokens)
+        if cached is not None:
+            return cached
+        if torch.cuda.is_available():
+            raise RuntimeError("CUDA is visible. Greedy decode stays on CPU so it does not load weights onto the GPU.")
+        checkpoint = torch.load(ckpt, map_location="cpu", weights_only=False)
+        hp = checkpoint.get("hyper_parameters") or {}
+        config = _config_from(hp)
+        model = GPT(config)
+        state = {
+            key.removeprefix("model."): value
+            for key, value in checkpoint["state_dict"].items()
+            if key.startswith("model.")
+        }
+        model.load_state_dict(state)
+        model.eval()
+        broken = next((name for name, value in model.named_parameters() if not torch.isfinite(value).all()), None)
+        if broken is not None:
+            raise RuntimeError(f"checkpoint weights are not finite ({broken})")
+        vocab = int(config.vocab_size)
+        if vocab == 255:
+            ids = list(_GREEDY_PROMPT.encode("utf-8"))
+        else:
+            ids = _tokenizer_gpt2().encode(_GREEDY_PROMPT)
+        idx = torch.tensor([ids], dtype=torch.long)
+        out = model.generate(idx, max_new_tokens=tokens, temperature=0, top_k=None)
+        row = [int(token) for token in out[0].tolist()]
+        text = bytes(row).decode("utf-8", errors="replace") if vocab == 255 else _tokenizer_gpt2().decode(row)
+        payload = {
+            "run": run,
+            "which": which,
+            "step": checkpoint.get("global_step"),
+            "tokens": tokens,
+            "temperature": 0,
+            "text": text,
+        }
+        cache.parent.mkdir(parents=True, exist_ok=True)
+        cache.write_text(json.dumps({"mtime_ns": stamp, "tokens": tokens, "payload": payload}))
+        return payload
 
 
 def _labels(vocab: int, count: int, table: str) -> list[str]:
@@ -339,7 +409,7 @@ PAGE = r"""<!DOCTYPE html>
   p { margin: 0 0 12px; color: var(--muted); }
   .row { display: flex; flex-wrap: wrap; gap: 10px; align-items: end; margin-bottom: 10px; }
   label { display: grid; gap: 4px; font-size: 13px; color: var(--muted); }
-  input, select, button { font: inherit; color: var(--ink); background: white; border: 1px solid var(--line); padding: 6px 8px; }
+  input, select, button, a.nav { font: inherit; color: var(--ink); background: white; border: 1px solid var(--line); padding: 6px 8px; text-decoration: none; }
   #stage { position: relative; height: 680px; background: white; border: 1px solid var(--line); }
   canvas { width: 100%; height: 100%; display: block; }
   #hover { position: absolute; pointer-events: none; background: white; border: 1px solid var(--line); padding: 4px 6px; font-size: 12px; display: none; }
@@ -349,8 +419,9 @@ PAGE = r"""<!DOCTYPE html>
 <body>
 <main>
   <h1>R3 embeddings</h1>
-  <p>Token and position rows from any checkpoint whose embedding width is 3. Prediction stays on CPU. Drag to orbit, scroll to zoom, right-drag to pan.</p>
+  <p>Token and position rows from any checkpoint whose embedding width is 3. Prediction stays on CPU. Drag to orbit, scroll to zoom, right-drag to pan. <a href="/">Runs</a> are on this same server.</p>
   <div class="row">
+    <a class="nav" href="/">Runs</a>
     <label>run <select id="run"></select></label>
     <label>checkpoint <select id="which"><option>best</option><option>last</option></select></label>
     <label>table <select id="table"><option value="wte">token embeddings</option><option value="wpe">position embeddings</option></select></label>
@@ -572,7 +643,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self) -> None:
         parsed = urlparse(self.path)
-        if parsed.path in ("/", "/index.html", "/r3-embeddings.html"):
+        if parsed.path in ("/embeddings", "/r3-embeddings.html"):
             self._send(200, PAGE.encode(), "text/html; charset=utf-8")
             return
         if parsed.path == "/api/runs":
@@ -610,18 +681,9 @@ class Handler(BaseHTTPRequestHandler):
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Serve the R3 embedding and CPU prediction view")
-    parser.add_argument("--host", default=HOST)
-    parser.add_argument("--port", type=int, default=PORT)
-    args = parser.parse_args()
-    server = ThreadingHTTPServer((args.host, args.port), Handler)
-    print(f"http://{args.host}:{args.port}", flush=True)
-    try:
-        server.serve_forever()
-    except KeyboardInterrupt:
-        print()
-    finally:
-        server.server_close()
+    from dashboard import main as serve
+
+    serve()
 
 
 if __name__ == "__main__":

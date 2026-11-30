@@ -26,15 +26,17 @@
   h2 { font-size: 15px; font-weight: 600; margin: 28px 0 8px; }
   p { margin: 0; }
   .lede { color: var(--muted); max-width: 68ch; }
-  button, label { font: inherit; }
-  button {
+  button, label, a.nav { font: inherit; }
+  button, a.nav {
     background: transparent;
     color: var(--ink);
     border: 1px solid var(--line);
     border-radius: 4px;
     padding: 4px 10px;
     cursor: pointer;
+    text-decoration: none;
   }
+  .actions { display: flex; gap: 8px; align-items: center; }
   .top { display: flex; justify-content: space-between; gap: 16px; align-items: end; }
   .stats {
     display: grid;
@@ -97,7 +99,10 @@
       <h1>R3 runs</h1>
       <p class="lede" id="lede">TinyStories, context 256, AdamW peak 6e-4. Dashed lines are a uniform token.</p>
     </div>
-    <button id="reload" type="button">Reload</button>
+    <div class="actions">
+      <a class="nav" href="/embeddings">Embeddings</a>
+      <button id="reload" type="button">Reload</button>
+    </div>
   </div>
   <div class="stats" id="stats"></div>
   <div class="notes" id="notes"></div>
@@ -113,6 +118,12 @@
     <span class="caption">mean of each 500 steps</span>
   </div>
   <div class="plot" id="train"></div>
+
+  <div class="chart-head" id="distance-head" hidden>
+    <h2>Mean token distance</h2>
+    <span class="caption">mean Euclidean distance between distinct token rows. The losses above stay cross-entropy.</span>
+  </div>
+  <div class="plot" id="distance" hidden></div>
   <p class="caption" id="source" style="margin-top: 8px"></p>
 
   <h2>Runs</h2>
@@ -131,12 +142,14 @@
   <p class="caption" style="margin-top: 6px">Wall clock is from one banner in train_all.log to the next. Baseline includes the one-time tokenization. tok/s is the median after step 1000, so the validation pause is left out.</p>
 
   <h2>Samples</h2>
-  <p class="caption">Prompt “Once upon a time”, 80 new tokens, temperature 0.8, top-k 40. A late sample can still look like English while the loss is terrible, because top-k only draws from the model’s favorite tokens.</p>
+  <p class="caption">Prompt “Once upon a time”, 80 new tokens. The first text of each pair is the training sample, temperature 0.8, top-k 40. The second is greedy, temperature 0, from the saved checkpoint: every token is the argmax. Top-k can still look like a story when the mode of the weights does not.</p>
   <div class="samples" id="samples" style="margin-top: 12px"></div>
 </main>
 <div class="tip" id="tip"></div>
 <script>
 const hidden = new Set();
+const greedyCache = new Map();
+const greedyPending = new Set();
 let payload = null;
 let resizeTimer = 0;
 
@@ -219,7 +232,8 @@ function draw(host, key, showUniform) {
       if (value != null && value > maxValue) maxValue = value;
     }
   }
-  maxValue = Math.max(maxValue * 1.06, 1);
+  const floor = key === "embed_distance" ? 1e-3 : 1;
+  maxValue = Math.max(maxValue * 1.06, floor);
   const ticks = niceTicks(maxValue);
   const yMax = Math.max(maxValue, ticks[ticks.length - 1]);
   const xOf = (step) => pad.l + (step / maxStep) * plotW;
@@ -228,7 +242,7 @@ function draw(host, key, showUniform) {
   const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
   svg.setAttribute("viewBox", `0 0 ${width} ${height}`);
   svg.setAttribute("role", "img");
-  const label = key === "val_loss" ? "Validation loss" : "Training loss";
+  const label = key === "val_loss" ? "Validation loss" : key === "embed_distance" ? "Mean token distance" : "Training loss";
   svg.setAttribute("aria-label", `${label} against optimizer step`);
 
   for (const tick of ticks) {
@@ -363,6 +377,45 @@ function renderTable() {
   }
 }
 
+function showGreedy(pre, body) {
+  const caption = pre.previousElementSibling;
+  if (!body || body.error) {
+    pre.textContent = body && body.error ? body.error : "Could not read that checkpoint.";
+    return;
+  }
+  caption.textContent = `greedy · temperature 0 · ${body.which}.ckpt · step ${stepText(body.step)}`;
+  pre.textContent = body.text;
+}
+
+function requestGreedy(run, which, pre) {
+  const key = run + "\0" + which;
+  pre.dataset.key = key;
+  if (greedyCache.has(key)) {
+    showGreedy(pre, greedyCache.get(key));
+    return;
+  }
+  if (greedyPending.has(key)) return;
+  greedyPending.add(key);
+  const query = "/api/greedy?run=" + encodeURIComponent(run) + "&which=" + which;
+  fetch(query)
+    .then((response) => response.json().then((body) => ({ ok: response.ok, body })))
+    .then(({ ok, body }) => {
+      const payload = ok ? body : { error: (body && body.error) || "Could not read that checkpoint." };
+      greedyCache.set(key, payload);
+      document.querySelectorAll("pre.greedy").forEach((node) => {
+        if (node.dataset.key === key) showGreedy(node, payload);
+      });
+    })
+    .catch(() => {
+      const payload = { error: "Could not read that checkpoint." };
+      greedyCache.set(key, payload);
+      document.querySelectorAll("pre.greedy").forEach((node) => {
+        if (node.dataset.key === key) showGreedy(node, payload);
+      });
+    })
+    .finally(() => greedyPending.delete(key));
+}
+
 function renderSamples() {
   const root = document.getElementById("samples");
   root.replaceChildren();
@@ -376,13 +429,26 @@ function renderSamples() {
     for (const sample of run.samples) {
       const label = document.createElement("p");
       label.className = "caption";
-      label.textContent = `${sample.label} · step ${stepText(sample.step)}`;
+      label.textContent = `top-k 40 · temperature 0.8 · ${sample.label} · step ${stepText(sample.step)}`;
       const pre = document.createElement("pre");
       pre.textContent = sample.text;
+      const greedyLabel = document.createElement("p");
+      greedyLabel.className = "caption";
+      greedyLabel.textContent = "greedy · temperature 0 · reading the checkpoint";
+      const greedy = document.createElement("pre");
+      greedy.className = "greedy";
+      greedy.textContent = "Reading the checkpoint on CPU.";
       block.appendChild(label);
       block.appendChild(pre);
+      block.appendChild(greedyLabel);
+      block.appendChild(greedy);
     }
     root.appendChild(block);
+    const nodes = block.querySelectorAll("pre.greedy");
+    run.samples.forEach((sample, index) => {
+      const which = sample.label === "best validation" ? "best" : "last";
+      requestGreedy(run.name, which, nodes[index]);
+    });
   }
 }
 
@@ -396,10 +462,21 @@ function renderSource() {
   document.getElementById("source").textContent = bits.join(" ");
 }
 
+function renderDistance() {
+  const head = document.getElementById("distance-head");
+  const host = document.getElementById("distance");
+  const has = payload.runs.some((run) => (run.scalars.embed_distance || []).some((point) => point[1] != null));
+  head.hidden = !has;
+  host.hidden = !has;
+  if (has) draw(host, "embed_distance", false);
+  else host.replaceChildren();
+}
+
 function render() {
   renderStats();
   draw(document.getElementById("val"), "val_loss", true);
   draw(document.getElementById("train"), "train_loss", true);
+  renderDistance();
   renderNotes();
   renderTable();
   renderSamples();
@@ -419,6 +496,7 @@ window.addEventListener("resize", () => {
     if (!payload) return;
     draw(document.getElementById("val"), "val_loss", true);
     draw(document.getElementById("train"), "train_loss", true);
+    renderDistance();
   }, 80);
 });
 load();
