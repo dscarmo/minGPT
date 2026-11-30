@@ -120,8 +120,8 @@
   <div class="plot" id="train"></div>
 
   <div class="chart-head" id="distance-head" hidden>
-    <h2>Mean token distance</h2>
-    <span class="caption">mean Euclidean distance between distinct token rows. The losses above stay cross-entropy.</span>
+    <h2>Distance term</h2>
+    <span class="caption" id="distance-caption">Weight times the mean Euclidean distance, in nats subtracted from the cross-entropy.</span>
   </div>
   <div class="plot" id="distance" hidden></div>
   <p class="caption" id="source" style="margin-top: 8px"></p>
@@ -232,7 +232,7 @@ function draw(host, key, showUniform) {
       if (value != null && value > maxValue) maxValue = value;
     }
   }
-  const floor = key === "embed_distance" ? 1e-3 : 1;
+  const floor = key === "embed_distance" || key === "spread_loss" ? 1e-3 : 1;
   maxValue = Math.max(maxValue * 1.06, floor);
   const ticks = niceTicks(maxValue);
   const yMax = Math.max(maxValue, ticks[ticks.length - 1]);
@@ -242,7 +242,7 @@ function draw(host, key, showUniform) {
   const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
   svg.setAttribute("viewBox", `0 0 ${width} ${height}`);
   svg.setAttribute("role", "img");
-  const label = key === "val_loss" ? "Validation loss" : key === "embed_distance" ? "Mean token distance" : "Training loss";
+  const label = key === "val_loss" ? "Validation loss" : key === "spread_loss" ? "Distance term" : "Training loss";
   svg.setAttribute("aria-label", `${label} against optimizer step`);
 
   for (const tick of ticks) {
@@ -458,18 +458,27 @@ function renderSource() {
   const bits = ["Source: projects/R3/runs"];
   if (dvclive) bits.push("DVC Live steps are shown one ahead of the raw TSV so they match the checkpoint names.");
   if (tb) bits.push("TensorBoard event files are read as logged.");
-  bits.push("Y axis is cross-entropy in nats. X axis is the optimizer step.");
+  bits.push("The validation and training charts are cross-entropy in nats. X axis is the optimizer step.");
   document.getElementById("source").textContent = bits.join(" ");
 }
 
 function renderDistance() {
   const head = document.getElementById("distance-head");
   const host = document.getElementById("distance");
-  const has = payload.runs.some((run) => (run.scalars.embed_distance || []).some((point) => point[1] != null));
-  head.hidden = !has;
-  host.hidden = !has;
-  if (has) draw(host, "embed_distance", false);
-  else host.replaceChildren();
+  const caption = document.getElementById("distance-caption");
+  const runs = visibleRuns().filter((run) => (run.scalars.spread_loss || []).some((point) => point[1] != null));
+  head.hidden = runs.length === 0;
+  host.hidden = runs.length === 0;
+  if (!runs.length) {
+    host.replaceChildren();
+    return;
+  }
+  const weights = runs.map((run) => {
+    const weight = run.embed_spread == null ? "unset" : String(run.embed_spread);
+    return `${run.name} weight ${weight}`;
+  });
+  caption.textContent = `Weight times the mean Euclidean distance, in nats subtracted from the cross-entropy. ${weights.join(". ")}.`;
+  draw(host, "spread_loss", false);
 }
 
 function render() {

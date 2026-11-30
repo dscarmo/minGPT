@@ -396,8 +396,11 @@ class LitGPT(L.LightningModule):
         if not self.embed_spread:
             return loss
         distance = mean_pairwise_l2(self.model.wte.weight)
+        term = self.embed_spread * distance
         self.log("train/embed_distance", distance, on_step=True, on_epoch=False)
-        return loss - self.embed_spread * distance
+        self.log("train/spread_loss", term, on_step=True, on_epoch=False)
+        self.log("train/embed_spread", self.embed_spread, on_step=True, on_epoch=False)
+        return loss - term
 
     def validation_step(self, batch, batch_idx):
         _logits, loss = self.model(*batch)

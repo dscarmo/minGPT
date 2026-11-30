@@ -121,6 +121,10 @@ def _canonical(tag: str) -> str | None:
         return "tokens_per_s"
     if name in ("train/embed_distance", "train/embed_distance_step") or name.endswith("train/embed_distance"):
         return "embed_distance"
+    if name in ("train/spread_loss", "train/spread_loss_step") or name.endswith("train/spread_loss"):
+        return "spread_loss"
+    if name in ("train/embed_spread", "train/embed_spread_step") or name.endswith("train/embed_spread"):
+        return "embed_spread"
     if name.endswith("lr-AdamW/pg1") or name.endswith("/pg1"):
         return "lr"
     return None
@@ -367,6 +371,9 @@ def _one(run_dir: Path, logged: str | None, duration: int | None) -> dict | None
     if val_rows:
         final_step, final = val_rows[-1]
     dist_rows = series.get("embed_distance", [])
+    spread_rows = series.get("spread_loss", [])
+    weight_rows = [value for _, value in series.get("embed_spread", []) if value is not None]
+    logged_weight = weight_rows[-1] if weight_rows else None
     speed_rows = series.get("tokens_per_s", [])
     speed_values = [value for step, value in speed_rows if value is not None and step >= 1000]
     if not speed_values:
@@ -375,11 +382,13 @@ def _one(run_dir: Path, logged: str | None, duration: int | None) -> dict | None
     params = _params(run_dir)
     vocab = params.get("vocab_size") or 50257
     uniform = math.log(int(vocab))
+    weight = logged_weight if logged_weight is not None else params.get("embed_spread")
     return {
         "name": run_dir.name,
         "source": source,
         "description": _describe(params, logged),
         "uniform_loss": uniform,
+        "embed_spread": None if weight is None else round(float(weight), 4),
         "default_on": max_step >= 1000,
         "duration_s": duration,
         "tokens_per_s": None if not speed_values else round(_median(speed_values)),
@@ -394,6 +403,7 @@ def _one(run_dir: Path, logged: str | None, duration: int | None) -> dict | None
             "val_loss": _pack(val_rows, 4),
             "train_loss": _pack(_bucket_mean(train_rows), 4),
             "embed_distance": _pack(_bucket_mean(dist_rows), 4),
+            "spread_loss": _pack(_bucket_mean(spread_rows), 4),
         },
         "_val_rows": val_rows,
     }
